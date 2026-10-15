@@ -3,8 +3,10 @@ import hashlib
 import json
 import logging
 import time
+from datetime import timedelta
 
 import pytest
+from django.test import override_settings
 from django.utils.http import urlencode
 
 from ansible_base.authentication.models import AuthenticatorUser
@@ -548,3 +550,205 @@ def test_oauth2_application_token_summary_fallback(
         'scope': 'write',
         'token': ENCRYPTED_STRING,
     }
+
+
+def _assert_ttl_delta(token_pk, expected_seconds, tolerance=10):
+    """Assert that (expires - created) of the token with `token_pk` is within `tolerance` seconds of `expected_seconds`."""
+    token = OAuth2AccessToken.objects.get(pk=token_pk)
+    delta = (token.expires - token.created).total_seconds()
+    assert abs(delta - expected_seconds) <= tolerance, f"Expected delta ~{expected_seconds}s, got {delta}s"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    'ttl, expected_seconds',
+    [
+        pytest.param(None, 3600, id='omitted-uses-platform-default'),
+        pytest.param(1800, 1800, id='shorten'),
+        pytest.param(3600, 3600, id='equal-to-platform-default'),
+        pytest.param(0, 3600, id='zero-uses-platform-default'),
+    ],
+)
+def test_oauth2_token_ttl_accepted(user_api_client, settings, ttl, expected_seconds):
+    """
+    A `ttl` up to the platform default sets the access token lifetime; omitting it or
+    passing 0 keeps the platform default (`ACCESS_TOKEN_EXPIRE_SECONDS`).
+    """
+    settings.OAUTH2_PROVIDER = {
+        **settings.OAUTH2_PROVIDER,
+        'ACCESS_TOKEN_EXPIRE_SECONDS': 3600,
+    }
+    data = {'scope': 'read'}
+    if ttl is not None:
+        data['ttl'] = ttl
+    url = get_relative_url('token-list')
+    response = user_api_client.post(url, data)
+    assert response.status_code == 201, response.data
+    # `ttl` is write-only and must never be echoed in the response
+    assert 'ttl' not in response.data
+    _assert_ttl_delta(response.data['id'], expected_seconds)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('client_fixture', ['user_api_client', 'admin_api_client'])
+def test_oauth2_token_ttl_above_platform_default(request, client_fixture, settings):
+    """
+    A `ttl` above the platform default is rejected for both regular users and admins.
+    """
+    client = request.getfixturevalue(client_fixture)
+    settings.OAUTH2_PROVIDER = {
+        **settings.OAUTH2_PROVIDER,
+        'ACCESS_TOKEN_EXPIRE_SECONDS': 3600,
+    }
+    url = get_relative_url('token-list')
+    response = client.post(url, {'scope': 'read', 'ttl': 7200})
+    assert response.status_code == 400, response.data
+    assert 'must not exceed the platform default of 3600' in str(response.data['ttl'][0])
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    'ttl',
+    [
+        pytest.param(-5, id='negative'),
+        pytest.param(None, id='null'),
+        pytest.param('not-an-int', id='non-integer'),
+    ],
+)
+def test_oauth2_token_ttl_invalid(user_api_client, settings, ttl):
+    """
+    `ttl` must be a non-null, non-negative integer.
+    """
+    settings.OAUTH2_PROVIDER = {
+        **settings.OAUTH2_PROVIDER,
+        'ACCESS_TOKEN_EXPIRE_SECONDS': 3600,
+    }
+    url = get_relative_url('token-list')
+    # JSON so that `null` reaches the serializer as None
+    response = user_api_client.post(url, {'scope': 'read', 'ttl': ttl}, format='json')
+    assert response.status_code == 400, response.data
+    assert 'ttl' in response.data
+    assert OAuth2AccessToken.objects.count() == 0
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    'ttl, expected_seconds',
+    [
+        # any positive `ttl` gives a valid (not already expired) token
+        pytest.param(3600, 3600, id='positive-ttl'),
+        # `ttl=0` takes the default path, so the token is created already expired, same as
+        # omitting `ttl` (a pre-existing misconfiguration the codebase already warns about)
+        pytest.param(0, 0, id='zero-ttl'),
+    ],
+)
+def test_oauth2_token_ttl_with_zero_platform_default(user_api_client, settings, ttl, expected_seconds):
+    """
+    Misconfiguration: `ACCESS_TOKEN_EXPIRE_SECONDS` is 0.
+    """
+    settings.OAUTH2_PROVIDER = {
+        **settings.OAUTH2_PROVIDER,
+        'ACCESS_TOKEN_EXPIRE_SECONDS': 0,
+    }
+    url = get_relative_url('token-list')
+    response = user_api_client.post(url, {'scope': 'read', 'ttl': ttl})
+    assert response.status_code == 201, response.data
+    _assert_ttl_delta(response.data['id'], expected_seconds)
+
+
+@pytest.mark.django_db
+def test_oauth2_token_ttl_app_token(oauth2_application, admin_api_client, settings):
+    """
+    The same `ttl` rules apply to application tokens.
+    """
+    settings.OAUTH2_PROVIDER = {
+        **settings.OAUTH2_PROVIDER,
+        'ACCESS_TOKEN_EXPIRE_SECONDS': 3600,
+    }
+    url = get_relative_url('token-list')
+    response = admin_api_client.post(url, {'scope': 'read', 'application': oauth2_application[0].pk, 'ttl': 1800})
+    assert response.status_code == 201, response.data
+    _assert_ttl_delta(response.data['id'], 1800)
+    # A refresh token is still created for app tokens
+    assert OAuth2RefreshToken.objects.count() == 1
+
+
+@pytest.mark.django_db
+def test_oauth2_token_ttl_does_not_affect_refresh_token(oauth2_application, admin_api_client, settings):
+    """
+    `ttl` only governs the access token; the refresh token is still governed by
+    `REFRESH_TOKEN_EXPIRE_SECONDS`.
+    """
+    settings.OAUTH2_PROVIDER = {
+        **settings.OAUTH2_PROVIDER,
+        'ACCESS_TOKEN_EXPIRE_SECONDS': 3600,
+        'REFRESH_TOKEN_EXPIRE_SECONDS': 7200,
+    }
+    url = get_relative_url('token-list')
+    response = admin_api_client.post(url, {'scope': 'read', 'application': oauth2_application[0].pk, 'ttl': 1800})
+    assert response.status_code == 201, response.data
+    access_token = OAuth2AccessToken.objects.get(pk=response.data['id'])
+    refresh_token = OAuth2RefreshToken.objects.get(access_token=access_token)
+    # The access token lifetime is governed by `ttl`
+    _assert_ttl_delta(access_token.pk, 1800)
+    # The refresh token is not stamped with the `ttl`; its effective expiry is
+    # `created + REFRESH_TOKEN_EXPIRE_SECONDS` (see TokenView.create_token_response),
+    # i.e. governed by the platform setting, not by `ttl`
+    effective_refresh_expiry = refresh_token.created + timedelta(seconds=7200)
+    assert effective_refresh_expiry > access_token.expires
+
+
+@pytest.mark.django_db
+def test_oauth2_grant_flow_unaffected_by_ttl(oauth2_application_password, user, unauthenticated_api_client, settings):
+    """
+    The `/o/token/` grant flow is unaffected by `ttl`; `expires_in` still equals
+    `ACCESS_TOKEN_EXPIRE_SECONDS`.
+
+    Note: django-oauth-toolkit caches its settings and the view's `OAuthLibCore`
+    (which bakes `token_expires_in` in at construction), so `override_settings`
+    (which triggers the `setting_changed` signal) plus
+    `ALWAYS_RELOAD_OAUTHLIB_CORE` are used instead of mutating the dict.
+    """
+    with override_settings(
+        OAUTH2_PROVIDER={
+            **settings.OAUTH2_PROVIDER,
+            'ACCESS_TOKEN_EXPIRE_SECONDS': 3600,
+            'ALWAYS_RELOAD_OAUTHLIB_CORE': True,
+        }
+    ):
+        app = oauth2_application_password[0]
+        secret = oauth2_application_password[1]
+        url = get_relative_url('oauth2_provider:token')
+        data = {
+            'grant_type': 'password',
+            'username': user.username,
+            'password': 'password',
+            'scope': 'read',
+        }
+        resp = unauthenticated_api_client.post(
+            url,
+            data=urlencode(data),
+            content_type='application/x-www-form-urlencoded',
+            headers={'Authorization': 'Basic ' + base64.b64encode(f"{app.client_id}:{secret}".encode()).decode()},
+        )
+        assert resp.status_code == 201, resp.content
+        assert resp.json()['expires_in'] == 3600
+
+
+@pytest.mark.django_db
+def test_oauth2_token_ttl_rejected_on_update(oauth2_admin_access_token, admin_api_client, admin_user, settings):
+    """
+    `ttl` can only be set at token creation; PATCH/PUT with `ttl` is rejected.
+    """
+    settings.OAUTH2_PROVIDER = {
+        **settings.OAUTH2_PROVIDER,
+        'ACCESS_TOKEN_EXPIRE_SECONDS': 3600,
+    }
+    url = get_relative_url('token-detail', kwargs={'pk': oauth2_admin_access_token[0].pk})
+    response = admin_api_client.patch(url, {'ttl': 1800})
+    assert response.status_code == 400, response.data
+    assert 'can only be set at token creation' in str(response.data['ttl'][0])
+
+    response = admin_api_client.put(url, {'user': admin_user.pk, 'ttl': 1800})
+    assert response.status_code == 400, response.data
+    assert 'can only be set at token creation' in str(response.data['ttl'][0])
