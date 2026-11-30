@@ -216,6 +216,29 @@ def test_ignore_conflicts_without_row_return_skips_batch_attempt(monkeypatch):
         ("(2601) Cannot insert duplicate key row", True),
         ("(547) The INSERT statement conflicted with the FOREIGN KEY constraint", False),
         ("(23000) some other integrity failure", False),
+        # mssql_python pip-driver messages carry no native error number
+        # (AAP-103941): the driver's ddbc_error/driver_error attributes are
+        # plain strings, so the SQL Server message text is the only signal.
+        (
+            "Driver Error: Integrity constraint violation; DDBC Error: [Microsoft][SQL Server]Violation of UNIQUE KEY constraint '_dup_probe_uc'. "
+            "Cannot insert duplicate key in object 'dbo._dup_probe'. The duplicate key value is (a).",
+            True,
+        ),
+        (
+            "Driver Error: Integrity constraint violation; DDBC Error: [Microsoft][SQL Server]Cannot insert duplicate key row in object "
+            "'dbo._dup_probe' with unique index '_dup_probe_ix'. The duplicate key value is (a).",
+            True,
+        ),
+        (
+            "Driver Error: Integrity constraint violation; DDBC Error: [Microsoft][SQL Server]The INSERT statement conflicted with the CHECK constraint "
+            '"_dup_probe_cc". The conflict occurred in database "master", table "dbo._dup_probe", column \'id\'.',
+            False,
+        ),
+        (
+            "Driver Error: Integrity constraint violation; DDBC Error: [Microsoft][SQL Server]The INSERT statement conflicted with the FOREIGN KEY constraint "
+            '"_dup_probe_fk". The conflict occurred in database "master", table "dbo._dup_probe".',
+            False,
+        ),
     ],
 )
 def test_is_unique_key_violation(message, expected):

@@ -34,20 +34,39 @@ _SAVEPOINT_FALLBACK_BATCH = 50
 _UNIQUE_KEY_ERROR_NUMBERS = frozenset((2627, 2601))
 _NATIVE_ERROR_NUMBER_RE = re.compile(r"\((\d+)\)")
 
+# The mssql_python pip driver (the stack components install when the runtime
+# image carries no system MS ODBC driver) exposes no structured error
+# information — its ddbc_error/driver_error attributes are plain strings —
+# so its messages carry no "(2627)"/"(2601)" numbers. The SQL Server message
+# text is the only signal there. These patterns match the English message
+# shapes for the two duplicate-key failures and nothing else: check- and
+# foreign-key violations read "The INSERT statement conflicted with the
+# CHECK/FOREIGN KEY constraint ...", which matches neither pattern. A server
+# configured with a non-English message language defeats this match (and the
+# numbers above keep working on pyodbc-based stacks).
+_UNIQUE_KEY_MESSAGE_RES = (
+    re.compile(r"Violation of UNIQUE KEY constraint"),
+    re.compile(r"Cannot insert duplicate key row in object .+ with unique index"),
+)
+
 
 def _is_unique_key_violation(exc: BaseException) -> bool:
     """True when a SQL Server IntegrityError is a duplicate-key failure.
 
-    mssql-django surfaces the native error number only inside the exception
-    message text, so scan the exception and its cause chain for "(2627)" /
-    "(2601)".
+    Two detection mechanisms, tried in order against the exception and its
+    cause chain: the native error number inside message text ("(2627)" /
+    "(2601)", the pyodbc path) and the English message shapes the
+    mssql_python driver emits (AAP-103941).
     """
     error: BaseException | None = exc
     while error is not None:
         for arg in getattr(error, "args", ()) or ():
-            for match in _NATIVE_ERROR_NUMBER_RE.finditer(str(arg)):
+            text = str(arg)
+            for match in _NATIVE_ERROR_NUMBER_RE.finditer(text):
                 if int(match.group(1)) in _UNIQUE_KEY_ERROR_NUMBERS:
                     return True
+            if any(pattern.search(text) for pattern in _UNIQUE_KEY_MESSAGE_RES):
+                return True
         error = error.__cause__
     return False
 
