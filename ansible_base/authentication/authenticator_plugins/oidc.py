@@ -1,8 +1,9 @@
+import hashlib
 import logging
-import os
 import ssl
 
 import jwt
+from django.core.cache import cache
 from django.core.validators import MinValueValidator
 from django.utils.translation import gettext_lazy as _
 from jwt import PyJWK, get_unverified_header
@@ -16,7 +17,13 @@ from ansible_base.authentication.authenticator_plugins.base import (
     jwks_cache_timeout_field,
     jwks_url_timeout_field,
 )
-from ansible_base.authentication.jwk_client import DEFAULT_JWKS_CACHE_TIMEOUT, DEFAULT_JWKS_URL_TIMEOUT, CachedJWKClient
+from ansible_base.authentication.jwk_client import (
+    DEFAULT_JWKS_CACHE_TIMEOUT,
+    DEFAULT_JWKS_URL_TIMEOUT,
+    CachedJWKClient,
+    JWKSFetchTimeoutError,
+    build_jwks_ssl_context,
+)
 from ansible_base.authentication.social_auth import SocialAuthMixin, SocialAuthValidateCallbackMixin
 from ansible_base.lib.serializers.fields import BooleanField, CharField, ChoiceField, DictField, IntegerField, ListField, URLField
 from ansible_base.lib.serializers.validators import JWTAlgorithmListFieldValidator
@@ -225,6 +232,25 @@ class AuthenticatorPlugin(SocialAuthMixin, SocialAuthValidateCallbackMixin, Open
     category = "sso"
     configuration_encrypted_fields = ["SECRET"]
 
+    def configuration_updated(
+        self,
+        *,
+        authenticator_id: int,
+        previous_configuration: dict,
+        previous_modified: object,
+        configuration: dict,
+        modified: object,
+    ) -> None:
+        """Delete superseded JWKS and discovery entries whenever a save moves this authenticator."""
+        CachedJWKClient.invalidate_cache_namespace(f"authenticator:{authenticator_id}:{previous_modified.isoformat()}")
+
+    @property
+    def _log_name(self) -> str:
+        """Return a logging label that also works for an unpersisted plugin."""
+        instance = self.database_instance
+        slug = getattr(instance, "slug", None) if instance is not None else None
+        return str(slug) if slug is not None else self.type
+
     @property
     def groups_claim(self):
         return self.setting("GROUPS_CLAIM")
@@ -243,6 +269,33 @@ class AuthenticatorPlugin(SocialAuthMixin, SocialAuthValidateCallbackMixin, Open
         # This is a copy of super without caching, which avoids data
         # from one OIDC based authenticator showing up in another
         return self.get_json(self.oidc_endpoint() + "/.well-known/openid-configuration")
+
+    def jwks_uri(self) -> str:
+        """Resolve the JWKS URI without making discovery a per-validation dependency."""
+        configured_uri = self.setting("JWKS_URI", self.JWKS_URI)
+        if configured_uri:
+            return configured_uri
+
+        cache_namespace = self._jwks_cache_namespace()
+        cache_key = self._discovery_jwks_uri_cache_key(cache_namespace)
+        if cache_key is not None:
+            cached_uri = cache.get(cache_key)
+            if isinstance(cached_uri, str):
+                return cached_uri
+
+        resolved_uri = self.get_setting_config("JWKS_URI", "jwks_uri", self.JWKS_URI)
+        cache_timeout = self.setting("JWKS_CACHE_TIMEOUT", DEFAULT_JWKS_CACHE_TIMEOUT)
+        if cache_key is not None and cache_timeout > 0:
+            cache.set(cache_key, resolved_uri, timeout=cache_timeout)
+        return resolved_uri
+
+    @staticmethod
+    def _discovery_jwks_uri_cache_key(cache_namespace: str | None) -> str | None:
+        """Return the shared cache key for a discovery-resolved JWKS URI."""
+        if cache_namespace is None:
+            return None
+        namespace = hashlib.sha256(cache_namespace.encode()).hexdigest()
+        return f"jwks_uri:{namespace}"
 
     def _jwks_cache_namespace(self) -> str | None:
         """Return a cache namespace tied to this authenticator's persisted configuration version.
@@ -279,17 +332,7 @@ class AuthenticatorPlugin(SocialAuthMixin, SocialAuthValidateCallbackMixin, Open
         keep trusting identity providers signed by a configured internal CA. Like
         ``requests``, treat a directory value as an OpenSSL ``capath``.
         """
-        if not self.setting("VERIFY_SSL", True):
-            ssl_context = ssl.create_default_context()  # NOSONAR(S5527) -- this context must disable hostname checks for configured local self-signed IdPs.
-            ssl_context.check_hostname = False  # NOSONAR(S5527) -- required with CERT_NONE for configured local self-signed IdPs.
-            ssl_context.verify_mode = ssl.CERT_NONE  # NOSONAR(S4830) -- configured local-development support for self-signed IdPs.
-            return ssl_context
-        ca_bundle = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
-        if ca_bundle:
-            if os.path.isdir(ca_bundle):
-                return ssl.create_default_context(capath=ca_bundle)
-            return ssl.create_default_context(cafile=ca_bundle)
-        return None
+        return build_jwks_ssl_context(self.setting("VERIFY_SSL", True))
 
     @staticmethod
     def _jwk_data(signing_key: PyJWK) -> dict:
@@ -311,14 +354,19 @@ class AuthenticatorPlugin(SocialAuthMixin, SocialAuthValidateCallbackMixin, Open
 
     def _find_valid_key_without_kid(self, jwk_client: CachedJWKClient, id_token: str) -> dict | None:
         """Try every provider key when the token header omits ``kid``."""
+        # Unlike kid-ful refreshes, waiting for a peer's in-flight fetch is
+        # intentional: a kid-less token can select the refreshed key mid-rotation.
         for refresh in (False, True):
             try:
                 jwk_set = jwk_client.get_jwk_set(refresh=refresh)
+            except JWKSFetchTimeoutError:
+                logger.warning(f"Timed out waiting for a peer's in-flight JWKS fetch for authenticator {self._log_name}")
+                return None
             except PyJWKClientConnectionError:
-                logger.warning(f"OIDC provider JWKS endpoint is unavailable for authenticator {self.name}")
+                logger.warning(f"OIDC provider JWKS endpoint is unavailable for authenticator {self._log_name}")
                 return None
             except PyJWTError as e:
-                logger.debug(f"Unable to retrieve JWKS keys for authenticator {self.name}: {e}")
+                logger.debug(f"Unable to retrieve JWKS keys for authenticator {self._log_name}: {e}")
                 return None
             for signing_key in jwk_set.keys:
                 key = self._jwk_data(signing_key)
@@ -345,7 +393,7 @@ class AuthenticatorPlugin(SocialAuthMixin, SocialAuthValidateCallbackMixin, Open
         try:
             kid = get_unverified_header(id_token).get("kid")
         except PyJWTError as e:
-            logger.warning(f"Unable to inspect token header for authenticator {self.name}: {e}")
+            logger.warning(f"Unable to inspect token header for authenticator {self._log_name}: {e}")
             return None
 
         jwk_client = self._jwk_client()
@@ -355,29 +403,35 @@ class AuthenticatorPlugin(SocialAuthMixin, SocialAuthValidateCallbackMixin, Open
         key = None
         try:
             key = self._jwk_data(jwk_client.get_signing_key_from_jwt(id_token))
+        except JWKSFetchTimeoutError:
+            logger.warning(f"Timed out waiting for a peer's in-flight JWKS fetch for authenticator {self._log_name}")
+            return None
         except PyJWKClientConnectionError:
             # A forced refresh would only hit the same unreachable endpoint again
             # and can leave a cooldown marker that delays recovery when it returns.
-            logger.warning(f"OIDC provider JWKS endpoint is unavailable for authenticator {self.name}")
+            logger.warning(f"OIDC provider JWKS endpoint is unavailable for authenticator {self._log_name}")
             return None
         except PyJWTError as e:
-            logger.debug(f"No usable cached JWKS key for authenticator {self.name}: {e}")
+            logger.debug(f"No usable cached JWKS key for authenticator {self._log_name}: {e}")
 
-        if key is None or not self._signature_matches(id_token, key):
+        valid = key is not None and self._signature_matches(id_token, key)
+        if not valid:
             # An unknown kid or a reused kid whose key changed means the provider
             # rotated keys. Force one coordinated refresh and retry validation.
             try:
                 key = self._jwk_data(jwk_client.refresh_signing_key_from_jwt(id_token))
+            except JWKSFetchTimeoutError:
+                logger.warning(f"Timed out waiting for a peer's in-flight JWKS fetch for authenticator {self._log_name}")
+                return None
             except PyJWKClientConnectionError:
-                logger.warning(f"OIDC provider JWKS endpoint is unavailable during refresh for authenticator {self.name}")
+                logger.warning(f"OIDC provider JWKS endpoint is unavailable during refresh for authenticator {self._log_name}")
                 return None
             except PyJWTError as e:
-                logger.debug(f"Unable to refresh JWKS keys for authenticator {self.name}: {e}")
+                logger.debug(f"Unable to refresh JWKS keys for authenticator {self._log_name}: {e}")
                 return None
+            valid = self._signature_matches(id_token, key)
 
-        if self._signature_matches(id_token, key):
-            return key
-        return None
+        return key if valid else None
 
     def public_key(self):
         key = self.setting("PUBLIC_KEY")

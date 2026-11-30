@@ -106,6 +106,7 @@ def test_cached_jwk_client_invalidates_known_entries_for_a_cache_namespace():
     namespace = hashlib.sha256(b"authenticator:7:version-one").hexdigest()
     delete_many.assert_called_once_with(
         (
+            f"jwks_uri:{namespace}",
             f"jwk_set:{namespace}",
             f"jwk_set_kids:{namespace}",
             f"jwks_refresh:{namespace}",

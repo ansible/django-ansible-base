@@ -1,9 +1,12 @@
 import hashlib
+import os
 import random
+import ssl
 import time
 from typing import Any
 from uuid import uuid4
 
+import certifi
 from django.core.cache import cache
 from jwt import PyJWK, PyJWKClient, PyJWKSet, get_unverified_header
 from jwt.exceptions import PyJWKClientConnectionError, PyJWKClientError, PyJWKError, PyJWKSetError
@@ -19,6 +22,22 @@ MIN_JWKS_URL_TIMEOUT = 1
 MAX_JWKS_URL_TIMEOUT = 300
 INITIAL_JWKS_FETCH_RETRY_SECONDS = 0.02
 MAX_JWKS_FETCH_RETRY_SECONDS = 0.25
+
+
+def build_jwks_ssl_context(verify_ssl: bool) -> ssl.SSLContext | None:
+    """Build the TLS context used by token-verifying plugins for JWKS requests."""
+    if not verify_ssl:
+        ssl_context = ssl.create_default_context()  # NOSONAR(S5527) -- this context must disable hostname checks for configured local self-signed IdPs.
+        ssl_context.check_hostname = False  # NOSONAR(S5527) -- required with CERT_NONE for configured local self-signed IdPs.
+        ssl_context.verify_mode = ssl.CERT_NONE  # NOSONAR(S4830) -- configured local-development support for self-signed IdPs.
+        return ssl_context
+
+    ca_bundle = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
+    if ca_bundle:
+        if os.path.isdir(ca_bundle):
+            return ssl.create_default_context(capath=ca_bundle)
+        return ssl.create_default_context(cafile=ca_bundle)
+    return ssl.create_default_context(cafile=certifi.where())
 
 
 class JWKSFetchTimeoutError(PyJWKClientConnectionError):
@@ -102,6 +121,7 @@ class CachedJWKClient(PyJWKClient):
         namespace = hashlib.sha256(cache_namespace.encode()).hexdigest()
         cache.delete_many(
             (
+                f"jwks_uri:{namespace}",
                 f"jwk_set:{namespace}",
                 f"jwk_set_kids:{namespace}",
                 f"jwks_refresh:{namespace}",

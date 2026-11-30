@@ -119,9 +119,14 @@ def test_oauth_bearer_plugin_validates_token_and_updates_claims(oauth_bearer_aut
         "groups": ["operators", 3],
         "scope": "read",
     }
+    ssl_context = Mock()
 
     with (
         patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+        patch(
+            "ansible_base.authentication.authenticator_plugins.oauth_bearer.build_jwks_ssl_context",
+            return_value=ssl_context,
+        ),
         patch(
             "ansible_base.authentication.authenticator_plugins.oauth_bearer.decode",
             return_value=claims,
@@ -150,7 +155,7 @@ def test_oauth_bearer_plugin_validates_token_and_updates_claims(oauth_bearer_aut
         cache_namespace=f"authenticator:{oauth_bearer_authenticator.pk}:{oauth_bearer_authenticator.modified.isoformat()}",
         lifespan=oauth_bearer_authenticator.configuration["JWKS_CACHE_TIMEOUT"],
         timeout=oauth_bearer_authenticator.configuration["JWKS_URL_TIMEOUT"],
-        ssl_context=None,
+        ssl_context=ssl_context,
     )
     assert decode_token.call_count == 2
     assert decode_token.call_args_list[1].kwargs == {
@@ -242,9 +247,14 @@ def test_oauth_bearer_plugin_defaults_missing_optional_configuration_for_existin
     signing_key = Mock(key="public-key")
     user = Mock(is_active=True, username="external-user")
     claims = {"email": "user@example.com", "sub": "subject", "groups": ["operators"]}
+    ssl_context = Mock()
     with (
         patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.decode", return_value={}) as decode_token,
         patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+        patch(
+            "ansible_base.authentication.authenticator_plugins.oauth_bearer.build_jwks_ssl_context",
+            return_value=ssl_context,
+        ),
         patch(
             "ansible_base.authentication.authenticator_plugins.oauth_bearer.get_or_create_authenticator_user",
             return_value=(user, Mock(), True),
@@ -264,7 +274,7 @@ def test_oauth_bearer_plugin_defaults_missing_optional_configuration_for_existin
         cache_namespace=f"authenticator:{oauth_bearer_authenticator.pk}:{oauth_bearer_authenticator.modified.isoformat()}",
         lifespan=3600,
         timeout=5,
-        ssl_context=None,
+        ssl_context=ssl_context,
     )
     update_claims.assert_called_once_with(user, oauth_bearer_authenticator, ["operators"], attrs=claims)
 

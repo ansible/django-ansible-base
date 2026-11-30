@@ -2,9 +2,10 @@ import copy
 import json
 import logging
 import ssl
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import jwt
 import pytest
@@ -15,6 +16,7 @@ from django.core.cache import cache
 from jwt.exceptions import PyJWKClientConnectionError
 
 from ansible_base.authentication.authenticator_plugins.oidc import AuthenticatorPlugin
+from ansible_base.authentication.jwk_client import JWKSFetchTimeoutError
 from ansible_base.lib.utils.response import get_relative_url
 
 FETCH_DATA = "ansible_base.authentication.jwk_client.PyJWKClient.fetch_data"
@@ -116,6 +118,25 @@ def test_find_valid_key_reuses_shared_cache_across_plugin_instances(oidc_authent
 
 
 @pytest.mark.django_db
+def test_find_valid_key_caches_the_discovery_resolved_jwks_uri(oidc_authenticator):
+    """A warm shared JWKS cache does not make discovery a per-validation dependency."""
+    key, jwk = _keypair("k1")
+    token = _token(key, "k1")
+    plugin = _plugin(oidc_authenticator, JWKS_URI="")
+
+    with (
+        patch.object(AuthenticatorPlugin, "get_json", return_value={"jwks_uri": JWKS_URI}) as get_json,
+        patch(FETCH_DATA, return_value={"keys": [jwk]}) as fetch_data,
+    ):
+        assert plugin.find_valid_key(token)["kid"] == "k1"
+        assert plugin.find_valid_key(token)["kid"] == "k1"
+
+    assert get_json.call_count == 1
+    assert fetch_data.call_count == 1
+    assert cache.get(plugin._discovery_jwks_uri_cache_key(plugin._jwks_cache_namespace())) == JWKS_URI
+
+
+@pytest.mark.django_db
 def test_find_valid_key_does_not_share_keys_between_authenticators(oidc_authenticator):
     """Each authenticator resolves keys from its own JWKS URI (AAP-101982 reproduction)."""
     first_key, first_jwk = _keypair("first")
@@ -181,6 +202,21 @@ def test_find_valid_key_honors_configured_cache_timeout(oidc_authenticator, cach
 
 
 @pytest.mark.django_db
+def test_find_valid_key_refetches_after_the_cache_ttl_expires(oidc_authenticator):
+    """A configured cache timeout causes a genuine time-based refetch."""
+    key, jwk = _keypair("k1")
+    token = _token(key, "k1")
+    plugin = _plugin(oidc_authenticator, JWKS_CACHE_TIMEOUT=1)
+
+    with patch(FETCH_DATA, return_value={"keys": [jwk]}) as fetch_data:
+        assert plugin.find_valid_key(token)["kid"] == "k1"
+        time.sleep(1.5)
+        assert plugin.find_valid_key(token)["kid"] == "k1"
+
+    assert fetch_data.call_count == 2
+
+
+@pytest.mark.django_db
 def test_jwk_client_uses_configured_cache_and_url_timeouts(oidc_authenticator):
     plugin = _plugin(oidc_authenticator, JWKS_CACHE_TIMEOUT=1234, JWKS_URL_TIMEOUT=42)
 
@@ -191,20 +227,15 @@ def test_jwk_client_uses_configured_cache_and_url_timeouts(oidc_authenticator):
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize(
-    ("verify_ssl", "ca_bundle_is_default"),
-    [
-        pytest.param(True, True, id="verify-ssl"),
-        pytest.param(False, False, id="skip-ssl-verification"),
-    ],
-)
-def test_jwk_client_honors_verify_ssl(oidc_authenticator, monkeypatch, verify_ssl, ca_bundle_is_default):
+@pytest.mark.parametrize("verify_ssl", [True, False], ids=["verify-ssl", "skip-ssl-verification"])
+def test_jwk_client_honors_verify_ssl(oidc_authenticator, monkeypatch, verify_ssl):
     monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
     monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
     client = _plugin(oidc_authenticator, VERIFY_SSL=verify_ssl)._jwk_client()
 
-    if ca_bundle_is_default:
-        assert client.ssl_context is None
+    if verify_ssl:
+        assert client.ssl_context is not None
+        assert client.ssl_context.verify_mode == ssl.CERT_REQUIRED
     else:
         assert client.ssl_context is not None
         assert client.ssl_context.verify_mode == ssl.CERT_NONE
@@ -240,7 +271,7 @@ def test_jwk_client_treats_a_ca_bundle_directory_as_a_capath(oidc_authenticator,
     create_default_context = ssl.create_default_context
 
     with patch(
-        "ansible_base.authentication.authenticator_plugins.oidc.ssl.create_default_context",
+        "ansible_base.authentication.jwk_client.ssl.create_default_context",
         side_effect=create_default_context,
     ) as mocked_create_default_context:
         client = _plugin(oidc_authenticator)._jwk_client()
@@ -313,6 +344,20 @@ def test_find_valid_key_refreshes_when_the_cached_key_stops_verifying(oidc_authe
 
 
 @pytest.mark.django_db
+def test_find_valid_key_verifies_a_valid_signature_once(oidc_authenticator):
+    key, jwk = _keypair("k1")
+    plugin = _plugin(oidc_authenticator)
+
+    with (
+        patch(FETCH_DATA, return_value={"keys": [jwk]}),
+        patch.object(AuthenticatorPlugin, "_signature_matches", return_value=True) as signature_matches,
+    ):
+        assert plugin.find_valid_key(_token(key, "k1"))["kid"] == "k1"
+
+    assert signature_matches.call_count == 1
+
+
+@pytest.mark.django_db
 def test_find_valid_key_does_not_fall_back_to_stale_keys_when_refresh_fails(oidc_authenticator):
     old_key, old_jwk = _keypair("k1")
     new_key, _new_jwk = _keypair("k2")
@@ -372,6 +417,28 @@ def test_find_valid_key_warns_when_the_provider_is_unavailable_during_refresh(oi
     assert fetch_data.call_count == 2
     assert len(_plugin_warnings(caplog)) == 1
     assert "unavailable during refresh" in _plugin_warnings(caplog)[0]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("kid", ["k1", None], ids=["with-kid", "without-kid"])
+def test_find_valid_key_distinguishes_a_fetch_lease_timeout_from_an_outage(oidc_authenticator, caplog, kid):
+    """Contention on a healthy JWKS endpoint is not reported as provider unavailability."""
+    key, _jwk = _keypair("k1")
+    plugin = _plugin(oidc_authenticator)
+    timeout = JWKSFetchTimeoutError("peer fetch in progress")
+    jwk_client = Mock(
+        get_signing_key_from_jwt=Mock(side_effect=timeout),
+        get_jwk_set=Mock(side_effect=timeout),
+    )
+
+    with (
+        patch.object(AuthenticatorPlugin, "_jwk_client", return_value=jwk_client),
+        caplog.at_level(logging.DEBUG, logger=OIDC_LOGGER),
+    ):
+        assert plugin.find_valid_key(_token(key, kid)) is None
+
+    assert len(_plugin_warnings(caplog)) == 1
+    assert "Timed out waiting for a peer's in-flight JWKS fetch" in _plugin_warnings(caplog)[0]
 
 
 @pytest.mark.django_db
@@ -489,6 +556,15 @@ def test_find_valid_key_rejects_malformed_tokens(oidc_authenticator):
     assert _plugin(oidc_authenticator).find_valid_key("not-a-token") is None
 
 
+def test_find_valid_key_logs_an_unpersisted_plugin_without_raising(caplog):
+    plugin = AuthenticatorPlugin()
+
+    with caplog.at_level(logging.DEBUG, logger=OIDC_LOGGER):
+        assert plugin.find_valid_key("not-a-token") is None
+
+    assert any("open_id_connect" in message for message in _plugin_messages(caplog))
+
+
 @pytest.mark.parametrize(
     "instance",
     [
@@ -502,6 +578,22 @@ def test_jwks_cache_namespace_requires_a_persisted_version(instance):
     plugin.database_instance = instance
 
     assert plugin._jwks_cache_namespace() is None
+
+
+def test_oidc_plugin_invalidates_the_superseded_jwks_namespace_on_save():
+    plugin = AuthenticatorPlugin()
+    previous_modified = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+
+    with patch("ansible_base.authentication.authenticator_plugins.oidc.CachedJWKClient.invalidate_cache_namespace") as invalidate:
+        plugin.configuration_updated(
+            authenticator_id=7,
+            previous_configuration={},
+            previous_modified=previous_modified,
+            configuration={},
+            modified=previous_modified + timedelta(seconds=1),
+        )
+
+    invalidate.assert_called_once_with("authenticator:7:2026-11-30T12:00:00+00:00")
 
 
 @pytest.mark.parametrize(

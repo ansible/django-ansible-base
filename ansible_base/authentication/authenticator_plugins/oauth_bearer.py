@@ -1,5 +1,4 @@
 import logging
-import ssl
 import warnings
 from typing import Any
 
@@ -20,7 +19,7 @@ from ansible_base.authentication.authenticator_plugins.base import (
     jwks_url_timeout_field,
 )
 from ansible_base.authentication.bearer_authentication import BearerAuthenticationResult, BearerTokenValidationError, ScopedBearerToken
-from ansible_base.authentication.jwk_client import DEFAULT_JWKS_CACHE_TIMEOUT, DEFAULT_JWKS_URL_TIMEOUT, CachedJWKClient
+from ansible_base.authentication.jwk_client import DEFAULT_JWKS_CACHE_TIMEOUT, DEFAULT_JWKS_URL_TIMEOUT, CachedJWKClient, build_jwks_ssl_context
 from ansible_base.authentication.utils.authentication import get_or_create_authenticator_user, get_social_auth_setting
 from ansible_base.authentication.utils.claims import merge_groups_from_claim_sources, update_user_claims
 from ansible_base.authentication.utils.user import normalize_and_get_email
@@ -710,20 +709,12 @@ class AuthenticatorPlugin(AbstractAuthenticatorPlugin):
 
     def _build_jwk_client(self, jwks_uri: str, configuration: dict[str, Any]) -> CachedJWKClient:
         """Create a JWKS client using the provider's explicit TLS and timeout settings."""
-        ssl_context = None
-        if not configuration.get("VERIFY_SSL", True):
-            # This is retained for local development against self-signed IdPs;
-            # production endpoints are still constrained to HTTPS by schema validation.
-            ssl_context = ssl.create_default_context()  # NOSONAR(S5527) -- this context must disable hostname checks for configured local self-signed IdPs.
-            ssl_context.check_hostname = False  # NOSONAR(S5527) -- required with CERT_NONE for configured local self-signed IdPs.
-            ssl_context.verify_mode = ssl.CERT_NONE  # NOSONAR(S4830) -- configured local-development support for self-signed IdPs.
-
         return CachedJWKClient(
             jwks_uri,
             cache_namespace=f"authenticator:{self.database_instance.pk}:{self.database_instance.modified.isoformat()}",
             lifespan=configuration.get("JWKS_CACHE_TIMEOUT", DEFAULT_JWKS_CACHE_TIMEOUT),
             timeout=configuration.get("JWKS_URL_TIMEOUT", DEFAULT_JWKS_URL_TIMEOUT),
-            ssl_context=ssl_context,
+            ssl_context=build_jwks_ssl_context(configuration.get("VERIFY_SSL", True)),
         )
 
     def _signing_key_for_token(self, jwk_client: CachedJWKClient, token: str) -> PyJWK:
