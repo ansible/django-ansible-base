@@ -46,6 +46,7 @@ _NATIVE_ERROR_NUMBER_RE = re.compile(r"\((\d+)\)")
 # numbers above keep working on pyodbc-based stacks).
 _UNIQUE_KEY_MESSAGE_RES = (
     re.compile(r"Violation of UNIQUE KEY constraint"),
+    re.compile(r"Violation of PRIMARY KEY constraint"),
     re.compile(r"Cannot insert duplicate key row in object .+ with unique index"),
 )
 

@@ -230,6 +230,11 @@ def test_ignore_conflicts_without_row_return_skips_batch_attempt(monkeypatch):
             True,
         ),
         (
+            "Driver Error: Integrity constraint violation; DDBC Error: [Microsoft][SQL Server]Violation of PRIMARY KEY constraint "
+            "'PK__dup_prob_3213E83F1A14E395'. Cannot insert duplicate key in object 'dbo._dup_probe'. The duplicate key value is (1).",
+            True,
+        ),
+        (
             "Driver Error: Integrity constraint violation; DDBC Error: [Microsoft][SQL Server]The INSERT statement conflicted with the CHECK constraint "
             '"_dup_probe_cc". The conflict occurred in database "master", table "dbo._dup_probe", column \'id\'.',
             False,
