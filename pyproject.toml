@@ -92,6 +92,10 @@ exclude = [ 'ansible_base/*/migrations/*', 'test_app/migrations/*', '.tox', 'bui
 [tool.pytest.ini_options]
 DJANGO_SETTINGS_MODULE = "test_app.settings"
 addopts = "--strict-markers --reuse-db --migrations -vvv"
+# Set explicitly to silence the pytest-asyncio deprecation warning, which
+# filterwarnings=error would otherwise turn into an INTERNALERROR at
+# pytest_configure. "function" matches pytest-asyncio's documented future default.
+asyncio_default_fixture_loop_scope = "function"
 filterwarnings = [
   "error",
   # FIXME: Update to use LoggingHandler from opentelemetry-instrumentation-logging
