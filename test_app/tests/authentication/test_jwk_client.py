@@ -119,6 +119,48 @@ def test_cached_jwk_client_invalidates_known_entries_for_a_cache_namespace():
     assert cache.get(client._signing_key_cache_key("key-id")) is None
 
 
+def test_cached_jwk_client_without_a_cache_family_has_no_family_index():
+    client = CachedJWKClient("https://issuer.example.com/keys")
+
+    assert client._cache_family_index_key is None
+    with patch("ansible_base.authentication.jwk_client.cache.set") as cache_set:
+        client._register_cache_namespace()
+
+    cache_set.assert_not_called()
+
+
+def test_cached_jwk_client_replaces_a_corrupt_family_index():
+    client = CachedJWKClient(
+        "https://issuer.example.com/keys",
+        cache_namespace="authenticator:7:version-one:keys",
+        cache_family="authenticator:7:version-one",
+    )
+    cache.set(client._cache_family_index_key, "not-a-list")
+
+    client._register_cache_namespace()
+
+    assert cache.get(client._cache_family_index_key) == [client._cache_namespace]
+
+
+def test_cached_jwk_client_skips_a_corrupt_key_id_index_during_invalidation():
+    family = "authenticator:7:version-one"
+    client = CachedJWKClient(
+        "https://issuer.example.com/keys",
+        cache_namespace=f"{family}:keys",
+        cache_family=family,
+    )
+    cache.set(client._cache_family_index_key, [client._cache_namespace])
+    cache.set(client._jwk_set_key_ids_cache_key, "not-a-list")
+
+    CachedJWKClient.invalidate_cache_namespace(family)
+
+    assert cache.get(client._cache_family_index_key) is None
+
+
+def test_cached_jwk_client_returns_no_key_ids_for_a_non_object_document():
+    assert CachedJWKClient._key_ids(None) == []
+
+
 def test_cached_jwk_client_discards_invalid_cached_jwk_and_refetches():
     client = CachedJWKClient("https://issuer.example.com/keys")
     token = _token()

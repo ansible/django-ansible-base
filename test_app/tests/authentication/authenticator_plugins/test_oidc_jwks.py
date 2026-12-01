@@ -625,6 +625,12 @@ def test_jwks_cache_namespace_requires_a_persisted_version(instance):
     assert plugin._jwks_cache_namespace() is None
 
 
+def test_jwks_key_cache_namespace_requires_a_persisted_version():
+    plugin = AuthenticatorPlugin()
+
+    assert plugin._jwks_key_cache_namespace(JWKS_URI) is None
+
+
 def test_oidc_plugin_invalidates_the_superseded_jwks_namespace_on_save():
     plugin = AuthenticatorPlugin()
     previous_modified = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
