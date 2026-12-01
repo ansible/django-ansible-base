@@ -138,6 +138,36 @@ def test_find_valid_key_caches_the_discovery_resolved_jwks_uri(oidc_authenticato
 
 
 @pytest.mark.django_db
+def test_find_valid_key_does_not_reuse_keys_when_discovery_changes_the_jwks_uri(oidc_authenticator):
+    """A newly discovered endpoint gets a fresh key cache even within one authenticator version."""
+    old_key, old_jwk = _keypair("revoked")
+    new_key, new_jwk = _keypair("current")
+    old_uri = "https://old-idp.example.com/keys"
+    new_uri = "https://new-idp.example.com/keys"
+    documents = {
+        old_uri: {"keys": [old_jwk]},
+        new_uri: {"keys": [new_jwk]},
+    }
+    plugin = _plugin(oidc_authenticator, JWKS_URI="")
+
+    def fetch_for_uri(client):
+        return documents[client.uri]
+
+    with (
+        patch.object(AuthenticatorPlugin, "get_json", side_effect=[{"jwks_uri": old_uri}, {"jwks_uri": new_uri}]) as get_json,
+        patch(FETCH_DATA, autospec=True, side_effect=fetch_for_uri) as fetch_data,
+    ):
+        assert plugin.find_valid_key(_token(old_key, "revoked"))["kid"] == "revoked"
+
+        cache.delete(plugin._discovery_jwks_uri_cache_key(plugin._jwks_cache_namespace()))
+        assert plugin.find_valid_key(_token(old_key, "revoked")) is None
+        assert plugin.find_valid_key(_token(new_key, "current"))["kid"] == "current"
+
+    assert get_json.call_count == 2
+    assert [call.args[0].uri for call in fetch_data.call_args_list] == [old_uri, new_uri, new_uri]
+
+
+@pytest.mark.django_db
 def test_find_valid_key_does_not_share_keys_between_authenticators(oidc_authenticator):
     """Each authenticator resolves keys from its own JWKS URI (AAP-101982 reproduction)."""
     first_key, first_jwk = _keypair("first")

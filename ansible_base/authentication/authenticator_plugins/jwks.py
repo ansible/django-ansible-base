@@ -51,6 +51,13 @@ class JWKSAuthenticatorMixin:
             return None
         return f"authenticator:{instance.pk}:{modified.isoformat()}"
 
+    def _jwks_key_cache_namespace(self, jwks_uri: str) -> str | None:
+        """Return a cache namespace tied to an authenticator version and JWKS URI."""
+        cache_namespace = self._jwks_cache_namespace()
+        if cache_namespace is None:
+            return None
+        return f"{cache_namespace}:{jwks_uri}"
+
     def _jwks_setting(self, name: str, default: Any, configuration: dict[str, Any] | None = None) -> Any:
         """Read a JWKS setting from a supplied configuration or the plugin settings."""
         if configuration is None:
@@ -61,7 +68,7 @@ class JWKSAuthenticatorMixin:
         """Create a JWKS client with shared namespace, TLS, and timeout handling."""
         return CachedJWKClient(
             jwks_uri,
-            cache_namespace=self._jwks_cache_namespace(),
+            cache_namespace=self._jwks_key_cache_namespace(jwks_uri),
             lifespan=self._jwks_setting("JWKS_CACHE_TIMEOUT", DEFAULT_JWKS_CACHE_TIMEOUT, configuration),
             timeout=self._jwks_setting("JWKS_URL_TIMEOUT", DEFAULT_JWKS_URL_TIMEOUT, configuration),
             ssl_context=build_jwks_ssl_context(self._jwks_setting("VERIFY_SSL", True, configuration)),
