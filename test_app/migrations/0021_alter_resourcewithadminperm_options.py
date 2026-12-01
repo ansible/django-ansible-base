@@ -6,7 +6,7 @@ from django.db import migrations
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('test_app', '0019_resourcewithadminperm'),
+        ('test_app', '0020_resourcewithadminperm'),
     ]
 
     operations = [

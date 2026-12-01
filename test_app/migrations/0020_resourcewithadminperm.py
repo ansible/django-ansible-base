@@ -7,7 +7,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('test_app', '0018_alter_animal_created_alter_animal_created_by_and_more'),
+        ('test_app', '0019_metadata_test_model'),
     ]
 
     operations = [
