@@ -101,7 +101,9 @@ def test_admin_roles_claim_is_ignored(oauth_bearer_authenticator):
 )
 def test_audience_injection_payloads_never_route_to_a_provider(oauth_bearer_authenticator, audience):
     """Injection text in the audience is an ordinary non-match; no query runs and no key is fetched (TC-1 N2)."""
-    token = jwt.encode({"iss": oauth_bearer_authenticator.configuration["ISSUER_URL"], "aud": audience}, "routing-only", algorithm="HS256")
+    token = jwt.encode(
+        {"iss": oauth_bearer_authenticator.configuration["ISSUER_URL"], "aud": audience}, "routing-only-secret-key-for-jwt-sha256", algorithm="HS256"
+    )
     plugin = AuthenticatorPlugin(database_instance=oauth_bearer_authenticator)
 
     with patch(f"{PLUGIN}.CachedJWKClient") as jwk_client:
