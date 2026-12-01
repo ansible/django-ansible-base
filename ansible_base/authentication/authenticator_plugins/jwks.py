@@ -2,8 +2,8 @@ from typing import Any
 
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.utils.translation import gettext_lazy as _
+from rest_framework.serializers import SerializerMetaclass
 
-from ansible_base.authentication.authenticator_plugins.base import BaseAuthenticatorConfiguration
 from ansible_base.authentication.jwk_client import (
     DEFAULT_JWKS_CACHE_TIMEOUT,
     DEFAULT_JWKS_URL_TIMEOUT,
@@ -15,7 +15,7 @@ from ansible_base.authentication.jwk_client import (
 from ansible_base.lib.serializers.fields import IntegerField
 
 
-class JWKSConfiguration(BaseAuthenticatorConfiguration):
+class JWKSConfigurationMixin(metaclass=SerializerMetaclass):
     """Configuration fields shared by authenticators that verify JWTs with JWKS."""
 
     JWKS_URL_TIMEOUT = IntegerField(

@@ -10,8 +10,8 @@ from jwt.exceptions import PyJWKClientConnectionError, PyJWTError
 from jwt.utils import base64url_decode
 from social_core.backends.open_id_connect import OpenIdConnectAuth
 
-from ansible_base.authentication.authenticator_plugins.base import AbstractAuthenticatorPlugin
-from ansible_base.authentication.authenticator_plugins.jwks import JWKSAuthenticatorMixin, JWKSConfiguration
+from ansible_base.authentication.authenticator_plugins.base import AbstractAuthenticatorPlugin, BaseAuthenticatorConfiguration
+from ansible_base.authentication.authenticator_plugins.jwks import JWKSAuthenticatorMixin, JWKSConfigurationMixin
 from ansible_base.authentication.jwk_client import DEFAULT_JWKS_CACHE_TIMEOUT, CachedJWKClient, JWKSFetchTimeoutError
 from ansible_base.authentication.social_auth import SocialAuthMixin, SocialAuthValidateCallbackMixin
 from ansible_base.lib.serializers.fields import BooleanField, CharField, ChoiceField, DictField, IntegerField, ListField, URLField
@@ -21,7 +21,7 @@ from ansible_base.lib.utils.settings import get_setting
 logger = logging.getLogger("ansible_base.authentication.authenticator_plugins.oidc")
 
 
-class OpenIdConnectConfiguration(JWKSConfiguration):
+class OpenIdConnectConfiguration(JWKSConfigurationMixin, BaseAuthenticatorConfiguration):
     documentation_url = "https://python-social-auth.readthedocs.io/en/latest/backends/oidc.html"
 
     #################################

@@ -12,8 +12,8 @@ from jwt.exceptions import ExpiredSignatureError, InvalidSignatureError, PyJWKCl
 from rest_framework.serializers import ValidationError
 from urllib3.exceptions import InsecureRequestWarning
 
-from ansible_base.authentication.authenticator_plugins.base import AbstractAuthenticatorPlugin
-from ansible_base.authentication.authenticator_plugins.jwks import JWKSAuthenticatorMixin, JWKSConfiguration
+from ansible_base.authentication.authenticator_plugins.base import AbstractAuthenticatorPlugin, BaseAuthenticatorConfiguration
+from ansible_base.authentication.authenticator_plugins.jwks import JWKSAuthenticatorMixin, JWKSConfigurationMixin
 from ansible_base.authentication.bearer_authentication import BearerAuthenticationResult, BearerTokenValidationError, ScopedBearerToken
 from ansible_base.authentication.jwk_client import CachedJWKClient
 from ansible_base.authentication.utils.authentication import get_or_create_authenticator_user, get_social_auth_setting
@@ -172,7 +172,7 @@ def apply_oidc_discovery(attrs: dict[str, Any]) -> dict[str, Any]:
     return attrs
 
 
-class OAuthBearerConfiguration(JWKSConfiguration):
+class OAuthBearerConfiguration(JWKSConfigurationMixin, BaseAuthenticatorConfiguration):
     documentation_url = "https://openid.net/specs/openid-connect-discovery-1_0.html"
 
     ISSUER_URL = URLField(
