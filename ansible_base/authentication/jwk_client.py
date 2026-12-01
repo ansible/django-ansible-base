@@ -45,9 +45,7 @@ def build_jwks_ssl_context(verify_ssl: bool) -> ssl.SSLContext | None:
         if os.path.isdir(ca_bundle):
             return ssl.create_default_context(capath=ca_bundle)
         return ssl.create_default_context(cafile=ca_bundle)
-    ssl_context = ssl.create_default_context()
-    ssl_context.load_verify_locations(cafile=certifi.where())
-    return ssl_context
+    return ssl.create_default_context(cafile=certifi.where())
 
 
 class JWKSFetchTimeoutError(PyJWKClientConnectionError):

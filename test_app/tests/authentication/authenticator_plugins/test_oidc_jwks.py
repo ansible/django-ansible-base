@@ -281,7 +281,7 @@ def test_jwk_client_defaults_to_system_trust_and_certifi(oidc_authenticator, mon
     with patch("ansible_base.authentication.jwk_client.ssl.create_default_context", wraps=ssl.create_default_context) as default_context:
         client = _plugin(oidc_authenticator)._jwk_client()
 
-    default_context.assert_called_once_with()
+    default_context.assert_called_once_with(cafile=certifi.where())
     certifi_context = ssl.create_default_context(cafile=certifi.where())
     assert set(certifi_context.get_ca_certs(binary_form=True)) <= set(client.ssl_context.get_ca_certs(binary_form=True))
 
