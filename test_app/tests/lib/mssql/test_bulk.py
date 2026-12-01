@@ -518,16 +518,25 @@ def capture_inserts(table):
     """Record the row count of every INSERT sent for ``table``.
 
     Uses connection.execute_wrapper, which sees the SQL exactly as the backend
-    sends it. Execute-time success says nothing about the outcome: with
-    ``OUTPUT INSERTED`` the mssql_python driver raises a duplicate-key error
-    only when the returned rows are fetched, after execute has returned.
+    sends it. A multi-row statement is a VALUES list on SQL Server and SQLite
+    and an UNNEST of per-column arrays on PostgreSQL. Execute-time success
+    says nothing about the outcome: with ``OUTPUT INSERTED`` the mssql_python
+    driver raises a duplicate-key error only when the returned rows are
+    fetched, after execute has returned.
     """
     row_counts = []
 
     def wrapper(execute, sql, params, many, context):
         if sql.lstrip().upper().startswith("INSERT") and table in sql:
             match = _MULTI_ROW_VALUES_RE.search(sql)
-            row_counts.append(match.group(0).count("(") if match else 1)
+            if match:
+                row_counts.append(match.group(0).count("("))
+            elif "UNNEST(" in sql.upper():
+                # PostgreSQL bulk inserts bind one array per column through
+                # INSERT ... SELECT * FROM UNNEST(...) instead of a VALUES list.
+                row_counts.append(len(params[0]))
+            else:
+                row_counts.append(1)
         return execute(sql, params, many, context)
 
     with connection.execute_wrapper(wrapper):
