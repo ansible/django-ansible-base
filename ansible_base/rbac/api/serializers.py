@@ -305,7 +305,7 @@ class AccessListMixin:
 
     @staticmethod
     def summarize_assignment_list(assignment_qs, obj_ct) -> list[AssignmentSummary]:
-        assignment_list = []
+        assignment_list: list[AssignmentSummary] = []
         team_ct = DABContentType.objects.get_for_model(get_team_model())
         for assignment in assignment_qs.distinct():
             if assignment.content_type_id is None:
