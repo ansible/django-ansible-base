@@ -10,6 +10,7 @@ from ansible_base.lib.testing.util import delete_authenticator
 from ansible_base.lib.utils.response import get_relative_url
 
 PLUGIN = "ansible_base.authentication.authenticator_plugins.oauth_bearer"
+JWK_PLUGIN = "ansible_base.authentication.authenticator_plugins.jwks"
 
 
 def _claims(configuration, email="external@example.com"):
@@ -29,7 +30,7 @@ def _external_login(client, authenticator, email="external@example.com"):
     get_api_authentication_backends.cache_clear()
     try:
         with ExitStack() as stack:
-            jwk_client = stack.enter_context(patch(f"{PLUGIN}.CachedJWKClient"))
+            jwk_client = stack.enter_context(patch(f"{JWK_PLUGIN}.CachedJWKClient"))
             stack.enter_context(patch(f"{PLUGIN}.decode", side_effect=lambda _token, **_kwargs: claims))
             jwk_client.return_value.get_signing_key_from_jwt.return_value = Mock(key="public-key")
             return client.get(get_relative_url("user-me"), headers={"Authorization": "Bearer external-token"})
@@ -115,7 +116,7 @@ def test_disabled_provider_stays_disabled_after_backend_cache_reload(oauth_beare
     get_api_authentication_backends.cache_clear()
     try:
         with (
-            patch(f"{PLUGIN}.CachedJWKClient") as jwk_client,
+            patch(f"{JWK_PLUGIN}.CachedJWKClient") as jwk_client,
             patch(f"{PLUGIN}.decode", side_effect=lambda _token, **_kwargs: _claims(oauth_bearer_authenticator.configuration)),
         ):
             response = unauthenticated_api_client.get(get_relative_url("user-me"), headers={"Authorization": "Bearer external-token"})

@@ -22,6 +22,7 @@ MIN_JWKS_URL_TIMEOUT = 1
 MAX_JWKS_URL_TIMEOUT = 300
 INITIAL_JWKS_FETCH_RETRY_SECONDS = 0.02
 MAX_JWKS_FETCH_RETRY_SECONDS = 0.25
+JWKS_CACHE_FAMILY_KEY_PREFIX = "jwks_cache_family:"
 
 
 def build_jwks_ssl_context(verify_ssl: bool) -> ssl.SSLContext | None:
@@ -66,7 +67,7 @@ class CachedJWKClient(PyJWKClient):
 
     forced_refresh_cooldown = DEFAULT_JWKS_REFRESH_COOLDOWN_SECONDS
 
-    def __init__(self, uri: str, cache_namespace: str | None = None, **kwargs: Any) -> None:
+    def __init__(self, uri: str, cache_namespace: str | None = None, cache_family: str | None = None, **kwargs: Any) -> None:
         """Initialize a client whose JWKS cache is owned exclusively by Django's shared cache.
 
         ``cache_namespace`` lets callers scope cached key material to their own
@@ -79,12 +80,15 @@ class CachedJWKClient(PyJWKClient):
         super().__init__(uri, **kwargs)
         self.cache_timeout = kwargs.get("lifespan", 300)
         self._cache_namespace = hashlib.sha256((cache_namespace or uri).encode()).hexdigest()
+        self._cache_family = hashlib.sha256(cache_family.encode()).hexdigest() if cache_family is not None else None
         self.forced_refresh_cooldown = self._configured_refresh_cooldown()
         # A fetch lease must outlive the originating HTTP request. Followers
         # use the same explicit JWKS timeout as the fetch owner, rather than
         # an unrelated request-worker timeout.
         self.fetch_wait_seconds = self.timeout
         self.fetch_lease_seconds = self.fetch_wait_seconds + 1
+        if self._cache_family is not None and self.cache_timeout > 0:
+            self._register_cache_namespace()
 
     @staticmethod
     def _configured_refresh_cooldown() -> int:
@@ -119,24 +123,54 @@ class CachedJWKClient(PyJWKClient):
         """Return the shared cache key for the key IDs the provider publishes."""
         return f"jwk_set_kids:{self._cache_namespace}"
 
+    @property
+    def _cache_family_index_key(self) -> str | None:
+        """Return the cache key listing URI-scoped namespaces in a family."""
+        if self._cache_family is None:
+            return None
+        return f"{JWKS_CACHE_FAMILY_KEY_PREFIX}{self._cache_family}"
+
+    def _register_cache_namespace(self) -> None:
+        """Record this URI-scoped namespace for family-wide invalidation."""
+        index_key = self._cache_family_index_key
+        if index_key is None:
+            return
+        namespaces = cache.get(index_key, [])
+        if not isinstance(namespaces, list):
+            namespaces = []
+        if self._cache_namespace not in namespaces:
+            namespaces.append(self._cache_namespace)
+            cache.set(index_key, namespaces, timeout=None)
+
     @classmethod
     def invalidate_cache_namespace(cls, cache_namespace: str) -> None:
-        """Delete known shared-cache entries for a superseded namespace.
+        """Delete shared-cache entries for a superseded namespace family.
 
-        Individual signing-key cache entries cannot be enumerated because their
-        key IDs are hashed. They are made unreachable by the caller switching
-        to a new namespace and expire according to their original TTL.
+        URI-scoped namespaces are indexed by their authenticator-version family.
+        The published key-ID index lets cleanup remove individual signing-key
+        entries as well as complete JWKS documents.
         """
         namespace = hashlib.sha256(cache_namespace.encode()).hexdigest()
-        cache.delete_many(
-            (
-                f"jwks_uri:{namespace}",
-                f"jwk_set:{namespace}",
-                f"jwk_set_kids:{namespace}",
-                f"jwks_refresh:{namespace}",
-                f"jwks_fetch:{namespace}",
+        family = hashlib.sha256(cache_namespace.encode()).hexdigest()
+        index_key = f"{JWKS_CACHE_FAMILY_KEY_PREFIX}{family}"
+        indexed_namespaces = cache.get(index_key, [])
+        cache_keys = []
+        for indexed_namespace in (namespace, *(indexed_namespaces if isinstance(indexed_namespaces, list) else [])):
+            cache_keys.extend(
+                (
+                    f"jwks_uri:{indexed_namespace}",
+                    f"jwk_set:{indexed_namespace}",
+                    f"jwk_set_kids:{indexed_namespace}",
+                    f"jwks_refresh:{indexed_namespace}",
+                    f"jwks_fetch:{indexed_namespace}",
+                )
             )
-        )
+            key_ids = cache.get(f"jwk_set_kids:{indexed_namespace}", [])
+            if not isinstance(key_ids, list):
+                continue
+            cache_keys.extend(f"jwk:{indexed_namespace}:{hashlib.sha256(key_id.encode()).hexdigest()}" for key_id in key_ids if isinstance(key_id, str))
+        cache_keys.append(index_key)
+        cache.delete_many(cache_keys)
 
     def _signing_key_cache_key(self, kid: str) -> str:
         """Return a cache key that safely scopes an individual signing key to this URI."""

@@ -9,12 +9,13 @@ import pytest
 import requests
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from django.conf import settings
+from django.core.cache import cache
 from django.test import override_settings
 from urllib3.exceptions import InsecureRequestWarning
 
 from ansible_base.authentication.authenticator_plugins.oauth_bearer import AuthenticatorPlugin
 from ansible_base.authentication.bearer_authentication import BearerTokenValidationError
-from ansible_base.authentication.jwk_client import JWKSFetchTimeoutError
+from ansible_base.authentication.jwk_client import CachedJWKClient, JWKSFetchTimeoutError
 
 
 def _claims(configuration, **overrides):
@@ -46,6 +47,24 @@ def test_oauth_bearer_plugin_invalidates_previous_jwks_namespace_on_save():
         plugin.authenticator_updated(authenticator_id=7, previous_modified=previous_modified)
 
     invalidate.assert_called_once_with("authenticator:7:2026-11-06T12:00:00+00:00")
+
+
+def test_oauth_bearer_plugin_invalidates_uri_scoped_jwks_entries_on_save():
+    previous_modified = datetime(2026, 11, 6, 12, 0, tzinfo=timezone.utc)
+    family = f"authenticator:7:{previous_modified.isoformat()}"
+    jwks_uri = "https://old-idp.example.com/keys"
+    client = CachedJWKClient(jwks_uri, cache_namespace=f"{family}:{jwks_uri}", cache_family=family)
+    jwk = {"kty": "oct", "k": "c2VjcmV0", "kid": "key-id", "alg": "HS256"}
+
+    cache.set(client._jwk_set_cache_key, {"keys": [jwk]}, timeout=client.cache_timeout)
+    cache.set(client._jwk_set_key_ids_cache_key, ["key-id"], timeout=client.cache_timeout)
+    cache.set(client._signing_key_cache_key("key-id"), jwk, timeout=client.cache_timeout)
+
+    AuthenticatorPlugin().authenticator_updated(authenticator_id=7, previous_modified=previous_modified)
+
+    assert cache.get(client._jwk_set_cache_key) is None
+    assert cache.get(client._jwk_set_key_ids_cache_key) is None
+    assert cache.get(client._signing_key_cache_key("key-id")) is None
 
 
 @pytest.mark.parametrize(
@@ -131,7 +150,11 @@ def test_oauth_bearer_plugin_validates_token_and_updates_claims(oauth_bearer_aut
 
     jwk_client.assert_called_once_with(
         oauth_bearer_authenticator.configuration["JWKS_URI"],
-        cache_namespace=f"authenticator:{oauth_bearer_authenticator.pk}:{oauth_bearer_authenticator.modified.isoformat()}",
+        cache_namespace=(
+            f"authenticator:{oauth_bearer_authenticator.pk}:{oauth_bearer_authenticator.modified.isoformat()}:"
+            f"{oauth_bearer_authenticator.configuration['JWKS_URI']}"
+        ),
+        cache_family=f"authenticator:{oauth_bearer_authenticator.pk}:{oauth_bearer_authenticator.modified.isoformat()}",
         lifespan=oauth_bearer_authenticator.configuration["JWKS_CACHE_TIMEOUT"],
         timeout=oauth_bearer_authenticator.configuration["JWKS_URL_TIMEOUT"],
         ssl_context=ssl_context,
@@ -250,7 +273,8 @@ def test_oauth_bearer_plugin_defaults_missing_optional_configuration_for_existin
     assert decode_token.call_args.kwargs["issuer"] == configuration["ISSUER_URL"]
     jwk_client.assert_called_once_with(
         configuration["JWKS_URI"],
-        cache_namespace=f"authenticator:{oauth_bearer_authenticator.pk}:{oauth_bearer_authenticator.modified.isoformat()}",
+        cache_namespace=(f"authenticator:{oauth_bearer_authenticator.pk}:{oauth_bearer_authenticator.modified.isoformat()}:{configuration['JWKS_URI']}"),
+        cache_family=f"authenticator:{oauth_bearer_authenticator.pk}:{oauth_bearer_authenticator.modified.isoformat()}",
         lifespan=3600,
         timeout=5,
         ssl_context=ssl_context,

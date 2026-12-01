@@ -69,6 +69,7 @@ class JWKSAuthenticatorMixin:
         return CachedJWKClient(
             jwks_uri,
             cache_namespace=self._jwks_key_cache_namespace(jwks_uri),
+            cache_family=self._jwks_cache_namespace(),
             lifespan=self._jwks_setting("JWKS_CACHE_TIMEOUT", DEFAULT_JWKS_CACHE_TIMEOUT, configuration),
             timeout=self._jwks_setting("JWKS_URL_TIMEOUT", DEFAULT_JWKS_URL_TIMEOUT, configuration),
             ssl_context=build_jwks_ssl_context(self._jwks_setting("VERIFY_SSL", True, configuration)),

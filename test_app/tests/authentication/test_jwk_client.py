@@ -100,19 +100,23 @@ def test_cached_jwk_client_uses_jwks_timeout_for_fetch_coordination(timeout, exp
 
 
 def test_cached_jwk_client_invalidates_known_entries_for_a_cache_namespace():
-    with patch("ansible_base.authentication.jwk_client.cache.delete_many") as delete_many:
-        CachedJWKClient.invalidate_cache_namespace("authenticator:7:version-one")
-
-    namespace = hashlib.sha256(b"authenticator:7:version-one").hexdigest()
-    delete_many.assert_called_once_with(
-        (
-            f"jwks_uri:{namespace}",
-            f"jwk_set:{namespace}",
-            f"jwk_set_kids:{namespace}",
-            f"jwks_refresh:{namespace}",
-            f"jwks_fetch:{namespace}",
-        )
+    client = CachedJWKClient(
+        "https://issuer.example.com/keys",
+        cache_namespace="authenticator:7:version-one:keys",
+        cache_family="authenticator:7:version-one",
     )
+    document = _jwk_document("key-id")
+    cache.set(client._jwk_set_cache_key, document, timeout=client.cache_timeout)
+    cache.set(client._jwk_set_key_ids_cache_key, ["key-id"], timeout=client.cache_timeout)
+    cache.set(client._signing_key_cache_key("key-id"), document["keys"][0], timeout=client.cache_timeout)
+
+    CachedJWKClient.invalidate_cache_namespace("authenticator:7:version-one")
+
+    family = hashlib.sha256(b"authenticator:7:version-one").hexdigest()
+    assert cache.get(f"jwks_cache_family:{family}") is None
+    assert cache.get(client._jwk_set_cache_key) is None
+    assert cache.get(client._jwk_set_key_ids_cache_key) is None
+    assert cache.get(client._signing_key_cache_key("key-id")) is None
 
 
 def test_cached_jwk_client_discards_invalid_cached_jwk_and_refetches():
