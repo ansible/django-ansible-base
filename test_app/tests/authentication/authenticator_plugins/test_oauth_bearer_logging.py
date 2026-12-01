@@ -31,7 +31,7 @@ def _plugin_authenticate(plugin, token, decode_side_effect, signing_key=None):
     """Run the plugin with a deterministic decode sequence and a mocked JWKS client."""
     signing_key = signing_key or Mock(key="public-key", _jwk_data={"kid": "test-key"})
     with (
-        patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+        patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client,
         patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.decode", side_effect=decode_side_effect),
     ):
         jwk_client.return_value.get_signing_key_from_jwt.return_value = signing_key
@@ -115,7 +115,7 @@ def test_unavailable_jwks_logs_a_warning_and_maps_to_provider_unavailable(oauth_
     token = "unavailable-token-value"
 
     with (
-        patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+        patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client,
         patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.decode", return_value=_routing_claims(oauth_bearer_authenticator.configuration)),
         caplog.at_level(logging.DEBUG, logger=PLUGIN_LOGGER),
     ):

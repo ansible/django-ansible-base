@@ -25,7 +25,14 @@ MAX_JWKS_FETCH_RETRY_SECONDS = 0.25
 
 
 def build_jwks_ssl_context(verify_ssl: bool) -> ssl.SSLContext | None:
-    """Build the TLS context used by token-verifying plugins for JWKS requests."""
+    """Build the TLS context used by token-verifying plugins for JWKS requests.
+
+    JWKS requests default to the host's system trust store and additionally load
+    certifi's bundle. This keeps OAuth Bearer's Platform trust-store behavior
+    while retaining Generic OIDC's prior requests-based default. Explicit
+    ``REQUESTS_CA_BUNDLE`` or ``CURL_CA_BUNDLE`` values replace both sources,
+    matching requests' file and OpenSSL hashed-directory support.
+    """
     if not verify_ssl:
         ssl_context = ssl.create_default_context()  # NOSONAR(S5527) -- this context must disable hostname checks for configured local self-signed IdPs.
         ssl_context.check_hostname = False  # NOSONAR(S5527) -- required with CERT_NONE for configured local self-signed IdPs.
@@ -37,7 +44,9 @@ def build_jwks_ssl_context(verify_ssl: bool) -> ssl.SSLContext | None:
         if os.path.isdir(ca_bundle):
             return ssl.create_default_context(capath=ca_bundle)
         return ssl.create_default_context(cafile=ca_bundle)
-    return ssl.create_default_context(cafile=certifi.where())
+    ssl_context = ssl.create_default_context()
+    ssl_context.load_verify_locations(cafile=certifi.where())
+    return ssl_context
 
 
 class JWKSFetchTimeoutError(PyJWKClientConnectionError):
@@ -152,7 +161,13 @@ class CachedJWKClient(PyJWKClient):
         return [key["kid"] for key in document.get("keys", []) if isinstance(key, dict) and key.get("kid")]
 
     def _published_key_ids(self) -> list[str] | None:
-        """Return the key IDs in the shared JWKS index, rebuilding it from the cached document."""
+        """Return the key IDs in the shared JWKS index.
+
+        A missing index is rebuilt only when the cached JWKS document still
+        exists. Returning ``None`` when that document is absent (because caching
+        is disabled, expired, or evicted) makes the caller fetch the provider's
+        current key set rather than manufacturing an empty index.
+        """
         key_ids = cache.get(self._jwk_set_key_ids_cache_key)
         if key_ids is not None:
             return key_ids
@@ -307,6 +322,9 @@ class CachedJWKClient(PyJWKClient):
                         return PyJWK.from_dict(cached_jwk)
                     except (AttributeError, PyJWKError):
                         pass
+                # Delete malformed cached key data and entries whose key ID is
+                # no longer present in the cached JWKS document. Both are stale;
+                # the next lookup must fetch and revalidate current key material.
                 cache.delete(cache_key)
 
         signing_key = super().get_signing_key_from_jwt(token)

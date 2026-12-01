@@ -109,6 +109,11 @@ once to handle key rotation. `JWKS_URL_TIMEOUT` controls JWKS requests and
 `USERINFO_URL_TIMEOUT` controls UserInfo requests. `VERIFY_SSL` should remain
 enabled outside a controlled development environment.
 
+When TLS verification is enabled, JWKS requests trust the host's system
+certificate store and certifi's CA bundle. Set `REQUESTS_CA_BUNDLE` or
+`CURL_CA_BUNDLE` to a PEM file or an OpenSSL hashed certificate directory to
+use a deployment-specific CA bundle instead.
+
 An expired or invalid token returns an RFC 6750 Bearer challenge. An
 unavailable JWKS provider is reported as an authentication-service failure;
 applications should monitor these failures rather than accepting a token

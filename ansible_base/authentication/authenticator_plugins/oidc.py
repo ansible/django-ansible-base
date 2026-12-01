@@ -1,6 +1,5 @@
 import hashlib
 import logging
-import ssl
 
 import jwt
 from django.core.cache import cache
@@ -11,19 +10,9 @@ from jwt.exceptions import PyJWKClientConnectionError, PyJWTError
 from jwt.utils import base64url_decode
 from social_core.backends.open_id_connect import OpenIdConnectAuth
 
-from ansible_base.authentication.authenticator_plugins.base import (
-    AbstractAuthenticatorPlugin,
-    BaseAuthenticatorConfiguration,
-    jwks_cache_timeout_field,
-    jwks_url_timeout_field,
-)
-from ansible_base.authentication.jwk_client import (
-    DEFAULT_JWKS_CACHE_TIMEOUT,
-    DEFAULT_JWKS_URL_TIMEOUT,
-    CachedJWKClient,
-    JWKSFetchTimeoutError,
-    build_jwks_ssl_context,
-)
+from ansible_base.authentication.authenticator_plugins.base import AbstractAuthenticatorPlugin
+from ansible_base.authentication.authenticator_plugins.jwks import JWKSAuthenticatorMixin, JWKSConfiguration
+from ansible_base.authentication.jwk_client import DEFAULT_JWKS_CACHE_TIMEOUT, CachedJWKClient, JWKSFetchTimeoutError
 from ansible_base.authentication.social_auth import SocialAuthMixin, SocialAuthValidateCallbackMixin
 from ansible_base.lib.serializers.fields import BooleanField, CharField, ChoiceField, DictField, IntegerField, ListField, URLField
 from ansible_base.lib.serializers.validators import JWTAlgorithmListFieldValidator
@@ -32,7 +21,7 @@ from ansible_base.lib.utils.settings import get_setting
 logger = logging.getLogger("ansible_base.authentication.authenticator_plugins.oidc")
 
 
-class OpenIdConnectConfiguration(BaseAuthenticatorConfiguration):
+class OpenIdConnectConfiguration(JWKSConfiguration):
     documentation_url = "https://python-social-auth.readthedocs.io/en/latest/backends/oidc.html"
 
     #################################
@@ -145,10 +134,6 @@ class OpenIdConnectConfiguration(BaseAuthenticatorConfiguration):
         ui_field_label=_("JWKS URI"),
     )
 
-    JWKS_URL_TIMEOUT = jwks_url_timeout_field()
-
-    JWKS_CACHE_TIMEOUT = jwks_cache_timeout_field()
-
     PUBLIC_KEY = CharField(
         help_text=_("The public key from your IDP. Only necessary if using keycloak for OIDC."),
         required=False,
@@ -224,25 +209,19 @@ class OpenIdConnectConfiguration(BaseAuthenticatorConfiguration):
     )
 
 
-class AuthenticatorPlugin(SocialAuthMixin, SocialAuthValidateCallbackMixin, OpenIdConnectAuth, AbstractAuthenticatorPlugin):  # type: ignore[override]
+class AuthenticatorPlugin(  # type: ignore[override]
+    SocialAuthMixin,
+    SocialAuthValidateCallbackMixin,
+    OpenIdConnectAuth,
+    JWKSAuthenticatorMixin,
+    AbstractAuthenticatorPlugin,
+):
     configuration_class = OpenIdConnectConfiguration
     type = "open_id_connect"
     display_name = _("Generic OIDC")
     logger = logger
     category = "sso"
     configuration_encrypted_fields = ["SECRET"]
-
-    def configuration_updated(
-        self,
-        *,
-        authenticator_id: int,
-        previous_configuration: dict,
-        previous_modified: object,
-        configuration: dict,
-        modified: object,
-    ) -> None:
-        """Delete superseded JWKS and discovery entries whenever a save moves this authenticator."""
-        CachedJWKClient.invalidate_cache_namespace(f"authenticator:{authenticator_id}:{previous_modified.isoformat()}")
 
     @property
     def _log_name(self) -> str:
@@ -270,8 +249,8 @@ class AuthenticatorPlugin(SocialAuthMixin, SocialAuthValidateCallbackMixin, Open
         # from one OIDC based authenticator showing up in another
         return self.get_json(self.oidc_endpoint() + "/.well-known/openid-configuration")
 
-    def jwks_uri(self) -> str:
-        """Resolve the JWKS URI without making discovery a per-validation dependency."""
+    def resolved_jwks_uri(self) -> str:
+        """Resolve the configured or discovery-provided JWKS URI without discovery per validation."""
         configured_uri = self.setting("JWKS_URI", self.JWKS_URI)
         if configured_uri:
             return configured_uri
@@ -297,42 +276,9 @@ class AuthenticatorPlugin(SocialAuthMixin, SocialAuthValidateCallbackMixin, Open
         namespace = hashlib.sha256(cache_namespace.encode()).hexdigest()
         return f"jwks_uri:{namespace}"
 
-    def _jwks_cache_namespace(self) -> str | None:
-        """Return a cache namespace tied to this authenticator's persisted configuration version.
-
-        Including ``modified`` means any save -- including enable/disable -- moves
-        this authenticator to a new namespace, so earlier key material is no longer
-        reachable from any worker. Without a persisted instance, ``CachedJWKClient``
-        falls back to scoping the cache by JWKS URI.
-        """
-        instance = self.database_instance
-        if instance is None or getattr(instance, "pk", None) is None:
-            return None
-        modified = getattr(instance, "modified", None)
-        if modified is None:
-            return None
-        return f"authenticator:{instance.pk}:{modified.isoformat()}"
-
     def _jwk_client(self) -> CachedJWKClient:
         """Build a JWKS client backed by DAB's shared, Django-cache-backed JWKS cache."""
-        return CachedJWKClient(
-            self.jwks_uri(),
-            cache_namespace=self._jwks_cache_namespace(),
-            lifespan=self.setting("JWKS_CACHE_TIMEOUT", DEFAULT_JWKS_CACHE_TIMEOUT),
-            timeout=self.setting("JWKS_URL_TIMEOUT", DEFAULT_JWKS_URL_TIMEOUT),
-            ssl_context=self._jwks_ssl_context(),
-        )
-
-    def _jwks_ssl_context(self) -> ssl.SSLContext | None:
-        """Return the TLS context used to fetch JWKS documents.
-
-        social-auth-core fetched JWKS documents through ``requests``, which trusts
-        ``REQUESTS_CA_BUNDLE``/``CURL_CA_BUNDLE`` while verification is enabled.
-        ``urlopen`` ignores those variables, so load the same bundle explicitly to
-        keep trusting identity providers signed by a configured internal CA. Like
-        ``requests``, treat a directory value as an OpenSSL ``capath``.
-        """
-        return build_jwks_ssl_context(self.setting("VERIFY_SSL", True))
+        return self._build_jwk_client(self.resolved_jwks_uri())
 
     @staticmethod
     def _jwk_data(signing_key: PyJWK) -> dict:

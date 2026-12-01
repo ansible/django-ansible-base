@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import certifi
 import jwt
 import pytest
 from cryptography import x509
@@ -239,6 +240,20 @@ def test_jwk_client_honors_verify_ssl(oidc_authenticator, monkeypatch, verify_ss
     else:
         assert client.ssl_context is not None
         assert client.ssl_context.verify_mode == ssl.CERT_NONE
+
+
+@pytest.mark.django_db
+def test_jwk_client_defaults_to_system_trust_and_certifi(oidc_authenticator, monkeypatch):
+    """JWKS verification preserves Platform trust and Generic OIDC compatibility."""
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+
+    with patch("ansible_base.authentication.jwk_client.ssl.create_default_context", wraps=ssl.create_default_context) as default_context:
+        client = _plugin(oidc_authenticator)._jwk_client()
+
+    default_context.assert_called_once_with()
+    certifi_context = ssl.create_default_context(cafile=certifi.where())
+    assert set(certifi_context.get_ca_certs(binary_form=True)) <= set(client.ssl_context.get_ca_certs(binary_form=True))
 
 
 @pytest.mark.django_db
@@ -584,14 +599,8 @@ def test_oidc_plugin_invalidates_the_superseded_jwks_namespace_on_save():
     plugin = AuthenticatorPlugin()
     previous_modified = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
 
-    with patch("ansible_base.authentication.authenticator_plugins.oidc.CachedJWKClient.invalidate_cache_namespace") as invalidate:
-        plugin.configuration_updated(
-            authenticator_id=7,
-            previous_configuration={},
-            previous_modified=previous_modified,
-            configuration={},
-            modified=previous_modified + timedelta(seconds=1),
-        )
+    with patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient.invalidate_cache_namespace") as invalidate:
+        plugin.authenticator_updated(authenticator_id=7, previous_modified=previous_modified)
 
     invalidate.assert_called_once_with("authenticator:7:2026-11-30T12:00:00+00:00")
 
