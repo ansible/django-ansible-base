@@ -1,6 +1,7 @@
 """Tests for ansible_base.lib.mssql.bulk — transparent MS SQL Server bulk writes."""
 
 import contextlib
+import re
 from types import SimpleNamespace
 from unittest import skipUnless
 from unittest.mock import Mock, call
@@ -131,6 +132,27 @@ def test_bulk_create_ignoring_conflicts_retries_per_row_after_batch_failure(monk
     assert all(c == call(using="default") for c in atomic.call_args_list)
 
 
+def test_bulk_create_ignoring_conflicts_retries_per_row_after_numberless_batch_failure(monkeypatch):
+    """The mssql_python driver reports a multi-row INSERT's duplicate key with
+    no native error number (AAP-103941); the batch must still fall back to
+    per-row inserts, skipping only the conflicting rows."""
+    queryset, fake = make_queryset(monkeypatch, can_return_rows=True, supports_ignore_conflicts=False)
+    patch_atomic(monkeypatch)
+    message = (
+        "Driver Error: Integrity constraint violation; DDBC Error: [Microsoft][SQL Server]Violation of UNIQUE KEY constraint '{}'. "
+        "Cannot insert duplicate key in object 'dbo.test_app_exampleevent'. The duplicate key value is (taken)."
+    )
+    spy = patch_super_bulk_create(monkeypatch, side_effect=IntegrityError(message.format("batch")))
+    objs = [make_event("a"), make_event("taken"), make_event("b"), make_event("taken")]
+    queryset._insert = Mock(side_effect=[[(1,)], IntegrityError(message.format("row")), [(2,)], IntegrityError(message.format("row"))])
+
+    result = queryset.bulk_create(objs, ignore_conflicts=True)
+
+    spy.assert_called_once_with(objs, batch_size=None, ignore_conflicts=False)
+    assert result == [objs[0], objs[2]]
+    assert [obj.id for obj in objs] == [1, None, 2, None]
+
+
 def test_bulk_create_ignoring_conflicts_reraises_non_unique_integrity_errors(monkeypatch):
     "A foreign-key or check-constraint violation (547) is not a duplicate key; it must raise."
     queryset, _ = make_queryset(monkeypatch, can_return_rows=True, supports_ignore_conflicts=False)
@@ -216,6 +238,34 @@ def test_ignore_conflicts_without_row_return_skips_batch_attempt(monkeypatch):
         ("(2601) Cannot insert duplicate key row", True),
         ("(547) The INSERT statement conflicted with the FOREIGN KEY constraint", False),
         ("(23000) some other integrity failure", False),
+        # mssql_python pip-driver messages carry no native error number
+        # (AAP-103941): the driver's ddbc_error/driver_error attributes are
+        # plain strings, so the SQL Server message text is the only signal.
+        (
+            "Driver Error: Integrity constraint violation; DDBC Error: [Microsoft][SQL Server]Violation of UNIQUE KEY constraint '_dup_probe_uc'. "
+            "Cannot insert duplicate key in object 'dbo._dup_probe'. The duplicate key value is (a).",
+            True,
+        ),
+        (
+            "Driver Error: Integrity constraint violation; DDBC Error: [Microsoft][SQL Server]Cannot insert duplicate key row in object "
+            "'dbo._dup_probe' with unique index '_dup_probe_ix'. The duplicate key value is (a).",
+            True,
+        ),
+        (
+            "Driver Error: Integrity constraint violation; DDBC Error: [Microsoft][SQL Server]Violation of PRIMARY KEY constraint "
+            "'PK__dup_prob_3213E83F1A14E395'. Cannot insert duplicate key in object 'dbo._dup_probe'. The duplicate key value is (1).",
+            True,
+        ),
+        (
+            "Driver Error: Integrity constraint violation; DDBC Error: [Microsoft][SQL Server]The INSERT statement conflicted with the CHECK constraint "
+            '"_dup_probe_cc". The conflict occurred in database "master", table "dbo._dup_probe", column \'id\'.',
+            False,
+        ),
+        (
+            "Driver Error: Integrity constraint violation; DDBC Error: [Microsoft][SQL Server]The INSERT statement conflicted with the FOREIGN KEY constraint "
+            '"_dup_probe_fk". The conflict occurred in database "master", table "dbo._dup_probe".',
+            False,
+        ),
     ],
 )
 def test_is_unique_key_violation(message, expected):
@@ -456,6 +506,140 @@ class TestBulkCreateLive:
             ObjectRole.objects.bulk_create(good + [dangling])
 
         assert not ObjectRole.objects.filter(role_definition=rd).exists()
+
+
+# A multi-row VALUES list: "VALUES (...), (...)" — placeholders may render as
+# %s or ? depending on the backend, so match only the row-group shape.
+_MULTI_ROW_VALUES_RE = re.compile(r"\bVALUES\s*\([^()]*\)(\s*,\s*\([^()]*\))+", re.IGNORECASE)
+
+
+@contextlib.contextmanager
+def capture_inserts(table):
+    """Record the row count of every INSERT sent for ``table``.
+
+    Uses connection.execute_wrapper, which sees the SQL exactly as the backend
+    sends it. A multi-row statement is a VALUES list on SQL Server and SQLite
+    and an UNNEST of per-column arrays on PostgreSQL. Execute-time success
+    says nothing about the outcome: with ``OUTPUT INSERTED`` the mssql_python
+    driver raises a duplicate-key error only when the returned rows are
+    fetched, after execute has returned.
+    """
+    row_counts = []
+
+    def wrapper(execute, sql, params, many, context):
+        if sql.lstrip().upper().startswith("INSERT") and table in sql:
+            match = _MULTI_ROW_VALUES_RE.search(sql)
+            if match:
+                row_counts.append(match.group(0).count("("))
+            elif "UNNEST(" in sql.upper():
+                # PostgreSQL bulk inserts bind one array per column through
+                # INSERT ... SELECT * FROM UNNEST(...) instead of a VALUES list.
+                row_counts.append(len(params[0]))
+            else:
+                row_counts.append(1)
+        return execute(sql, params, many, context)
+
+    with connection.execute_wrapper(wrapper):
+        yield row_counts
+
+
+def batch_conflict_warnings(caplog):
+    "Warnings the ignore-conflicts fallback logs when it classifies a batch statement's error as a duplicate key."
+    return [r for r in caplog.records if r.name == bulk_module.__name__ and r.getMessage().startswith("bulk_create batch conflicted")]
+
+
+@pytest.mark.django_db
+class TestMultiRowInsertIgnoringConflicts:
+    """ignore_conflicts against a real multi-row ``INSERT ... VALUES (...), (...)``.
+
+    The vendor-neutral assertions run everywhere, so PostgreSQL's native
+    ON CONFLICT DO NOTHING is the reference behavior. On SQL Server the batch
+    attempt is one multi-row INSERT (``return_rows_bulk_insert`` is on by
+    default); a single conflicting row rejects the whole statement, and the
+    duplicate-key detector must classify that statement-level error so the
+    per-row retry can skip only the conflicting rows.
+    """
+
+    table = ExampleEvent._meta.db_table
+
+    def names(self, prefix):
+        return sorted(ExampleEvent.objects.filter(name__startswith=prefix).values_list("name", flat=True))
+
+    def test_conflict_in_the_middle_of_a_multi_row_insert(self, caplog):
+        ExampleEvent.objects.create(name="mr-taken")
+        objs = [ExampleEvent(name=name) for name in ("mr-a", "mr-b", "mr-taken", "mr-c", "mr-d")]
+
+        with capture_inserts(self.table) as row_counts:
+            MSSQLSafeQuerySet(model=ExampleEvent).bulk_create(objs, ignore_conflicts=True)
+
+        # The first statement is a single multi-row INSERT carrying every row.
+        assert row_counts[0] == len(objs)
+        if connection.vendor == "microsoft":
+            # SQL Server rejects the whole statement on one duplicate; the
+            # detector recognizes it, and the fallback retries row by row.
+            assert len(batch_conflict_warnings(caplog)) == 1
+            assert row_counts[1:] == [1] * len(objs)
+            created = [obj for obj in objs if obj.name != "mr-taken"]
+            assert all(obj.pk is not None and obj._state.adding is False for obj in created)
+        assert self.names("mr-") == ["mr-a", "mr-b", "mr-c", "mr-d", "mr-taken"]
+
+    def test_duplicates_within_one_multi_row_insert(self, caplog):
+        "Rows of the same statement conflicting with each other: the first wins, as with ON CONFLICT DO NOTHING."
+        objs = [ExampleEvent(name=name) for name in ("dup-x", "dup-y", "dup-x", "dup-z", "dup-y")]
+
+        with capture_inserts(self.table) as row_counts:
+            MSSQLSafeQuerySet(model=ExampleEvent).bulk_create(objs, ignore_conflicts=True)
+
+        assert row_counts[0] == len(objs)
+        if connection.vendor == "microsoft":
+            assert len(batch_conflict_warnings(caplog)) == 1
+            assert [obj.pk is not None for obj in objs] == [True, True, False, True, False]
+        assert self.names("dup-") == ["dup-x", "dup-y", "dup-z"]
+
+    def test_conflict_in_a_later_multi_row_statement(self, caplog):
+        "With batch_size, a conflict in the second statement must neither drop nor duplicate rows of the first."
+        ExampleEvent.objects.create(name="mb-taken")
+        objs = [ExampleEvent(name=name) for name in ("mb-a", "mb-b", "mb-c", "mb-taken", "mb-d", "mb-e")]
+
+        with capture_inserts(self.table) as row_counts:
+            MSSQLSafeQuerySet(model=ExampleEvent).bulk_create(objs, batch_size=3, ignore_conflicts=True)
+
+        assert row_counts[:2] == [3, 3]
+        if connection.vendor == "microsoft":
+            # The first statement succeeded, but the batch attempt is one
+            # savepoint: the second statement's conflict rolls both back, and
+            # the per-row retry re-inserts all six rows.
+            assert len(batch_conflict_warnings(caplog)) == 1
+            assert row_counts[2:] == [1] * len(objs)
+        assert self.names("mb-") == ["mb-a", "mb-b", "mb-c", "mb-d", "mb-e", "mb-taken"]
+
+    @skipUnless(connection.vendor == "microsoft", "MS SQL Server only: PostgreSQL FKs are DEFERRABLE, checked at COMMIT")
+    @pytest.mark.django_db(transaction=True)
+    def test_multi_row_insert_with_duplicate_and_foreign_key_violation_raises(self):
+        """A multi-row INSERT mixing a duplicate key (unique filtered index,
+        error 2601) with a dangling foreign key must raise and leave nothing
+        committed: whichever error SQL Server reports for the statement, the
+        FK row is never skipped as a conflict."""
+        from django.contrib.auth import get_user_model
+
+        from ansible_base.rbac.models import RoleDefinition, RoleUserAssignment
+
+        rd = RoleDefinition.objects.create(name='bulk-mr-fk-rd')
+        user = get_user_model().objects.create(username='bulk-mr-fk-user')
+        other = get_user_model().objects.create(username='bulk-mr-fk-other')
+        RoleUserAssignment.objects.create(user=user, role_definition=rd, object_id='')
+        objs = [
+            RoleUserAssignment(user=other, role_definition=rd, object_id=''),
+            RoleUserAssignment(user=user, role_definition=rd, object_id=''),  # duplicate global assignment
+            RoleUserAssignment(user_id=99999999, role_definition=rd, object_id=''),  # dangling FK
+        ]
+
+        with capture_inserts(RoleUserAssignment._meta.db_table) as row_counts:
+            with pytest.raises(IntegrityError):
+                RoleUserAssignment.objects.bulk_create(objs, ignore_conflicts=True)
+
+        assert row_counts[0] == len(objs)
+        assert list(RoleUserAssignment.objects.filter(role_definition=rd).values_list("user_id", flat=True)) == [user.id]
 
 
 class TestManagerAttachment:
