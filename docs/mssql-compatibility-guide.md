@@ -73,7 +73,7 @@ Beyond those two packages, the vendor dispatch surface is exactly this list — 
 
 - The shared abstract model bases carry `MSSQLSafeManager` (`CommonModel`, `ImmutableCommonModel`, `ObjectRoleFields`, `RoleEvaluationFields`, and `Resource`), which routes `bulk_create`/`bulk_update` (and, for the rbac models, `delete`) through the SQL Server-safe implementations in `lib/mssql/bulk.py` and `rbac/caching.py`.
 - Five deletion entry points route through `delete_object_roles()` on SQL Server: `RoleDefinition.delete()` and its queryset, `DABContentType.delete()` and its queryset, and `ObjectRole`'s queryset delete.
-- `_insert_new` in `ansible_base/rbac/pipeline.py` inserts role assignments through the mssql-safe bulk path.
+- `bulk_create_ignoring_conflicts` in `ansible_base/lib/utils/bulk.py` routes inserts that need generated IDs and an inserted-only result through the mssql-safe bulk path. RBAC's `_insert_new` uses this shared utility.
 - `get_supported_lookups` in `ansible_base/rest_filters` drops `regex`/`iregex` from the supported lookups on SQL Server (see below).
 
 ## Transparent bulk writes
