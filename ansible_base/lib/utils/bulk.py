@@ -23,8 +23,13 @@ def _validate_insert(model: type[ModelT], objs: list[ModelT], identity_fields: S
             raise ValueError("Can't bulk create a multi-table inherited model")
     if any(obj.pk is not None for obj in objs):
         raise ValueError('Preassigned primary keys are not supported.')
-    identity = [opts.get_field(name) for name in identity_fields]
-    if not identity or any(not f.concrete or f.many_to_many or f.generated or f.primary_key for f in identity):
+    identity: list[Field] = []
+    for name in identity_fields:
+        field = opts.get_field(name)
+        if not isinstance(field, Field) or not field.concrete or field.many_to_many or field.generated or field.primary_key:
+            raise ValueError('Identity fields must be non-generated concrete fields other than the primary key.')
+        identity.append(field)
+    if not identity:
         raise ValueError('Identity fields must be non-generated concrete fields other than the primary key.')
     return identity
 
