@@ -281,9 +281,11 @@ def test_jwk_client_defaults_to_system_trust_and_certifi(oidc_authenticator, mon
     with patch("ansible_base.authentication.jwk_client.ssl.create_default_context", wraps=ssl.create_default_context) as default_context:
         client = _plugin(oidc_authenticator)._jwk_client()
 
-    default_context.assert_called_once_with(cafile=certifi.where())
+    default_context.assert_called_once_with()
     certifi_context = ssl.create_default_context(cafile=certifi.where())
+    system_context = ssl.create_default_context()
     assert set(certifi_context.get_ca_certs(binary_form=True)) <= set(client.ssl_context.get_ca_certs(binary_form=True))
+    assert set(system_context.get_ca_certs(binary_form=True)) <= set(client.ssl_context.get_ca_certs(binary_form=True))
 
 
 @pytest.mark.django_db
