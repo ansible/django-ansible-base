@@ -222,6 +222,39 @@ def test_bulk_create_ignoring_conflicts_reraises_non_unique_integrity_errors(mon
         queryset.bulk_create([obj], ignore_conflicts=True)
 
 
+def test_bulk_create_ignoring_conflicts_reraises_non_unique_errors_during_bisection(monkeypatch):
+    "A non-duplicate IntegrityError surfacing inside a bisection fragment propagates."
+    queryset, _ = make_queryset(monkeypatch, can_return_rows=True, supports_ignore_conflicts=False)
+    patch_atomic(monkeypatch)
+    objs = [make_event(name) for name in "abcd"]
+    spy = patch_super_bulk_create(
+        monkeypatch,
+        side_effect=[
+            IntegrityError("(2627) batch conflicted"),
+            IntegrityError("(547) first half conflicted with the FOREIGN KEY constraint"),
+        ],
+    )
+    queryset._insert = Mock()
+
+    with pytest.raises(IntegrityError, match="547"):
+        queryset.bulk_create(objs, ignore_conflicts=True)
+
+    # whole batch, then the failing first half
+    assert spy.call_count == 2
+    queryset._insert.assert_not_called()
+
+
+def test_bulk_create_attempt_ignoring_conflicts_empty_fragment_returns_no_rows(monkeypatch):
+    "The empty-fragment guard returns no rows without touching the database."
+    queryset, _ = make_queryset(monkeypatch, can_return_rows=True, supports_ignore_conflicts=False)
+    patch_atomic(monkeypatch)
+    spy = patch_super_bulk_create(monkeypatch)
+
+    assert queryset._bulk_create_attempt_ignoring_conflicts([], batch_size=None) == []
+
+    spy.assert_not_called()
+
+
 def test_bulk_create_ignoring_conflicts_propagates_other_errors(monkeypatch):
     "A non-IntegrityError (deadlock, truncation) reaches the caller unchanged."
     queryset, _ = make_queryset(monkeypatch, can_return_rows=True, supports_ignore_conflicts=False)
