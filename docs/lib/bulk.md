@@ -1,0 +1,46 @@
+# Insert rows and identify what was created
+
+Use `ansible_base.lib.utils.bulk.bulk_create_ignoring_conflicts` when callers
+need generated primary keys and must distinguish newly inserted rows from
+duplicates, without a pre-insert or post-insert lookup.
+
+```python
+from ansible_base.lib.utils.bulk import bulk_create_ignoring_conflicts
+
+created = bulk_create_ignoring_conflicts(
+    Event,
+    events,
+    identity_fields=['job_id', 'counter', 'job_created'],
+)
+```
+
+The result contains the original input instances that were inserted, in input
+order, with their primary keys and Django database state populated. Conflicting
+objects are omitted and remain unsaved. Repeated identities within a batch consume
+one returned row per object. Use Python object identity, rather than model equality,
+to identify which input instances were skipped.
+
+Identity fields must unambiguously identify the inserted row and retain their
+values during insertion. Include every component of the identity, including
+partition keys. Field names and foreign-key attnames are accepted. This utility
+does not support preassigned primary keys or multi-table inheritance.
+
+The utility selects the write database using Django's router unless `using` is
+provided, respects backend batch limits, and accepts an optional `batch_size`.
+All batches run in one transaction with a savepoint, so an insertion failure
+rolls back earlier batches and callers can recover inside an outer transaction.
+Primary keys and Django state are populated only on success; ordinary field
+pre-save processing can still modify fields. A later rollback of a caller's
+outer transaction does not restore Python objects.
+
+As with Django's `bulk_create`, model `save()` methods and save signals are not
+called. Callers own audit, notification, retry, and duplicate handling.
+
+PostgreSQL and SQLite with RETURNING use Django's private `QuerySet._insert`;
+the utility handles Django's single-row conflict result (`[None]`). SQL Server
+uses DAB's existing safe bulk adapter. Other backends must support both conflict
+ignoring and bulk RETURNING or the call raises `NotSupportedError`.
+
+SQLite's `INSERT OR IGNORE` also skips NOT NULL and CHECK violations. PostgreSQL
+and the SQL Server adapter ignore unique conflicts and raise other integrity
+errors. Test failure recovery on the deployment database, not only SQLite.
