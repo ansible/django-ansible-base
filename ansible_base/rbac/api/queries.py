@@ -1,9 +1,31 @@
-from typing import Union
+from typing import Optional, Union
 
 from django.db.models import Model
 
-from ..models import DABContentType, get_evaluation_model
+from ..models import DABContentType, ObjectRole, get_evaluation_model
+from ..permission_registry import permission_registry
 from ..remote import RemoteObject
+
+
+def global_team_assignment_qs(actor: Model, ct: DABContentType, permission: Optional[Model] = None):
+    """Queryset of the actor's membership assignments that grant global permission via a team.
+
+    An actor (user or team) can hold a global permission without a direct global
+    assignment: by being a member of a team that holds a global role for ``ct`` or
+    ``permission``. The assignment that conveys this is the actor's membership in
+    such a team. This mirrors the team->global traversal in
+    RoleDefinition.user_global_permissions so the drill-down agrees with the
+    access list.
+    """
+    team_model = permission_registry.team_model
+    team_assignment_cls = team_model._meta.get_field('role_assignments').related_model
+    if permission is not None:
+        global_team_ids = team_assignment_cls.objects.filter(content_type=None, role_definition__permissions=permission).values_list('team_id', flat=True)
+    else:
+        global_team_ids = team_assignment_cls.objects.filter(content_type=None, role_definition__permissions__content_type=ct).values_list('team_id', flat=True)
+    # Object roles whose holders obtain membership in those global teams
+    member_object_role_ids = ObjectRole.objects.filter(provides_teams__in=global_team_ids).values_list('id', flat=True)
+    return actor.role_assignments.filter(object_role_id__in=member_object_role_ids)
 
 
 def assignment_qs_user_to_obj(actor: Model, obj: Union[Model, RemoteObject]):
@@ -18,7 +40,9 @@ def assignment_qs_user_to_obj(actor: Model, obj: Union[Model, RemoteObject]):
 
     global_assignment_qs = actor.role_assignments.filter(content_type=None, role_definition__permissions__content_type=ct)
 
-    return (global_assignment_qs | obj_assignment_qs).distinct()
+    member_assignment_qs = global_team_assignment_qs(actor, ct)
+
+    return (global_assignment_qs | obj_assignment_qs | member_assignment_qs).distinct()
 
 
 def assignment_qs_user_to_obj_perm(actor: Model, obj: Union[Model, RemoteObject], permission: Model):
@@ -32,4 +56,6 @@ def assignment_qs_user_to_obj_perm(actor: Model, obj: Union[Model, RemoteObject]
 
     global_assignment_qs = actor.role_assignments.filter(content_type=None, role_definition__permissions=permission)
 
-    return (global_assignment_qs | obj_assignment_qs).distinct()
+    member_assignment_qs = global_team_assignment_qs(actor, ct, permission=permission)
+
+    return (global_assignment_qs | obj_assignment_qs | member_assignment_qs).distinct()
