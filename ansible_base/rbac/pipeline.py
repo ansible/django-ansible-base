@@ -7,13 +7,12 @@ from typing import Union, cast
 
 from django.apps import apps as django_apps
 from django.conf import settings
-from django.db import connection, connections, models, transaction
+from django.db import connection, models
 from django.db.models import Q
-from django.db.models.constants import OnConflict
 from django.db.models.signals import post_save  # TEMPORARY: see _fire_post_save / AAP-90162 merge-order note (consumers must connect to ONE signal, not both)
 
-from ansible_base.lib.mssql import bulk as mssql_bulk
 from ansible_base.lib.mssql.params import in_chunks
+from ansible_base.lib.utils.bulk import bulk_create_ignoring_conflicts
 from ansible_base.lib.utils.models import current_user_or_system_user
 from ansible_base.rbac.caching import (
     bulk_ancestor_roles,
@@ -281,76 +280,8 @@ def _audit_log_created(created_assignments: list[AssignmentBase]) -> None:
 
 
 def _insert_new(assignments: list[AssignmentBase], actor_id_field: str, model: type[AssignmentBase]) -> list[AssignmentBase]:
-    """Bulk-insert assignments and return only the newly-created rows (as the in-memory objects).
-
-    Each batch is one ``INSERT ... ON CONFLICT DO NOTHING RETURNING id, <actor>, role_definition,
-    object_role``, issued through the private ``QuerySet._insert``. ``bulk_create(ignore_conflicts=True)``
-    is built on the same method but never requests RETURNING, so it cannot say which rows it
-    inserted; ``_insert`` with ``returning_fields`` can, on PostgreSQL and SQLite 3.35+.
-    test_app/tests/rbac/test_insert_new.py pins this Django behavior so an upgrade that changes it
-    fails loudly instead of silently dropping audit/signal events.
-
-    Only the rows the statement inserted come back; rows skipped by a unique constraint (including
-    the partial global-assignment ones) do not. The one exception is a one-row batch that
-    conflicts, which Django's single-row path returns as ``[None]``; those are skipped. So there is
-    no pre- or post-insert query, and a concurrent insert of the same identity is never counted as
-    created here.
-
-    Returned rows are matched back to the in-memory objects by (actor, role_definition,
-    object_role), and those objects are returned with their PK backfilled, so they keep the
-    caller's role_definition, actor and object_role instances with no re-fetch. role_definition is
-    part of the key so global assignments (object_role is None) for different role definitions stay
-    distinct. The GFK content_object is not pre-loaded; it travels via the content_objects dict.
-
-    Pre-existing rows are deliberately not returned: ON CONFLICT DO NOTHING reports nothing about
-    the rows it skipped, and fetching them back would add an OR-of-pairs query (one that must be
-    chunked to stay under SQLite's expression-depth limit) to every grant. Callers needing a
-    pre-existing row fetch it themselves -- see RoleDefinition.give_permission and
-    RoleDefinition.give_or_remove_global_permission.
-
-    Callers guard against the empty case (see _create_assignments), so ``assignments`` is
-    always non-empty here.
-    """
-    if connections[model.objects.db].vendor == 'microsoft':
-        # mssql-django accepts on_conflict=OnConflict.IGNORE in _insert but does not
-        # implement it: the statement surfaces as a raw duplicate-key error. The mssql-safe
-        # bulk path provides the same contract — only inserted rows, PKs backfilled, no
-        # signals — so dispatch to it instead. Sanctioned dispatch point; see
-        # docs/mssql-compatibility-guide.md.
-        return mssql_bulk.bulk_create(model, assignments, ignore_conflicts=True)
-
-    opts = model._meta
-    fields = [f for f in opts.concrete_fields if not f.generated and f is not opts.pk]
-    returning_fields = [
-        opts.pk,
-        opts.get_field(actor_id_field.removesuffix('_id')),
-        opts.get_field('role_definition'),
-        opts.get_field('object_role'),
-    ]
-    for assignment in assignments:
-        assignment._prepare_related_fields_for_save(operation_name='bulk_create')
-    by_identity = {(getattr(a, actor_id_field), a.role_definition_id, a.object_role_id): a for a in assignments}
-    batch_size = max(connection.ops.bulk_batch_size(fields, assignments), 1)
-
-    created: list[AssignmentBase] = []
-    with transaction.atomic(using=model.objects.db, savepoint=False):
-        for start in range(0, len(assignments), batch_size):
-            rows = model.objects._insert(
-                assignments[start : start + batch_size],
-                fields=fields,
-                returning_fields=returning_fields,
-                on_conflict=OnConflict.IGNORE,
-            )
-            for row in rows:
-                if row is None:
-                    continue
-                pk, actor_id, role_definition_id, object_role_id = row
-                obj = by_identity[(actor_id, role_definition_id, object_role_id)]
-                obj.pk = pk
-                obj._state.adding = False
-                obj._state.db = model.objects.db
-                created.append(obj)
-    return created
+    """Insert assignments and preserve caller instances for audit and signal consumers."""
+    return bulk_create_ignoring_conflicts(model, assignments, identity_fields=[actor_id_field, 'role_definition', 'object_role'])
 
 
 def _fire_post_save(created_assignments: list[AssignmentBase]) -> None:
