@@ -266,10 +266,23 @@ def test_ignore_conflicts_without_row_return_skips_batch_attempt(monkeypatch):
             '"_dup_probe_fk". The conflict occurred in database "master", table "dbo._dup_probe".',
             False,
         ),
+        # A number inside a quoted identifier is part of a constraint name,
+        # not the native error number: a check constraint named [C(2627)] in
+        # a 547 message must not read as a duplicate-key failure.
+        (
+            "(23000) [23000] [Microsoft][ODBC Driver 18 for SQL Server][SQL Server]The INSERT statement conflicted with the CHECK constraint "
+            "'C(2627)'. The conflict occurred in database \"master\", table 'dbo._dup_probe', column 'id'. (547)",
+            False,
+        ),
+        (
+            "(23000) [23000] [Microsoft][ODBC Driver 18 for SQL Server][SQL Server]The INSERT statement conflicted with the CHECK constraint "
+            '"C(2601)". The conflict occurred in database "master", column \'id\'. (547)',
+            False,
+        ),
     ],
 )
 def test_is_unique_key_violation(message, expected):
-    assert bulk_module._is_unique_key_violation(IntegrityError(message)) is expected
+    assert bulk_module.is_unique_key_violation(IntegrityError(message)) is expected
 
 
 def test_is_unique_key_violation_walks_cause_chain():
@@ -278,7 +291,7 @@ def test_is_unique_key_violation_walks_cause_chain():
     exc = IntegrityError("(23000) wrapper")
     exc.__cause__ = cause
 
-    assert bulk_module._is_unique_key_violation(exc) is True
+    assert bulk_module.is_unique_key_violation(exc) is True
 
 
 def test_bulk_create_falls_back_to_savepoints_when_rows_not_returnable(monkeypatch):
