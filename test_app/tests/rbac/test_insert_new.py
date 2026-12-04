@@ -1,8 +1,7 @@
 """Tests for pipeline._insert_new and the private Django behavior it relies on.
 
-_insert_new calls the private QuerySet._insert with returning_fields and
-on_conflict=OnConflict.IGNORE. The first group of tests pins that Django/database
-behavior directly, so a Django upgrade that changes it fails here.
+_insert_new uses the shared RETURNING utility. The first group of tests pins
+the underlying Django/database behavior through QuerySet._insert directly.
 """
 
 from unittest import mock, skipIf
@@ -10,8 +9,8 @@ from unittest import mock, skipIf
 import pytest
 from django.db import connection
 from django.db.models.constants import OnConflict
-from django.db.models.query import QuerySet
 
+from ansible_base.lib.utils import bulk
 from ansible_base.rbac.models import RoleDefinition, RoleTeamAssignment, RoleUserAssignment
 from ansible_base.rbac.pipeline import _insert_new
 from test_app.models import Inventory, User
@@ -80,7 +79,7 @@ def test_private_insert_returns_no_rows_when_all_conflict(rando, inv_rd, inv_obj
     """When every row conflicts, nothing usable comes back.
 
     A single-object insert takes Django's one-row path (cursor.fetchone()) and yields [None]
-    rather than []; a multi-object insert yields []. _insert_new skips None rows for this reason.
+    rather than []; a multi-object insert yields []. The shared utility uses fetchall() to avoid this singleton special case.
     """
     opts = RoleUserAssignment._meta
     fields = [f for f in opts.concrete_fields if not f.generated and f is not opts.pk]
@@ -161,17 +160,17 @@ def test_mixed_batches(rando, inv_rd, inv_object_role):
 def test_concurrent_row_in_id_gap_is_not_reported(rando, other_user, inv_rd, inv_object_role):
     """A row committed by someone else between our inserts is never mistaken for ours."""
     third = User.objects.create(username='third-user')
-    real_insert = QuerySet._insert
+    real_insert = bulk._insert_batch
 
-    def insert_then_interleave(self, objs, *args, **kwargs):
-        rows = real_insert(self, objs, *args, **kwargs)
+    def insert_then_interleave(model, objs, *args, **kwargs):
+        rows = real_insert(model, objs, *args, **kwargs)
         # simulate another caller creating the same identity we are about to try in the next batch
         if not RoleUserAssignment.objects.filter(user=third).exists():
             RoleUserAssignment.objects.bulk_create([_user_assignment(third, inv_rd, inv_object_role)])
         return rows
 
     objs = [_user_assignment(other_user, inv_rd, inv_object_role), _user_assignment(third, inv_rd, inv_object_role)]
-    with mock.patch.object(connection.ops, 'bulk_batch_size', return_value=1), mock.patch.object(QuerySet, '_insert', insert_then_interleave):
+    with mock.patch.object(connection.ops, 'bulk_batch_size', return_value=1), mock.patch.object(bulk, '_insert_batch', insert_then_interleave):
         created = _insert_new(objs, 'user_id', RoleUserAssignment)
 
     assert created == objs[:1]
