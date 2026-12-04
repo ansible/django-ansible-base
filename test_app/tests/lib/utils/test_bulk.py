@@ -2,8 +2,8 @@ from unittest import mock
 
 import pytest
 from django.db import IntegrityError, connection
-from django.db.models.query import QuerySet
 
+from ansible_base.lib.utils import bulk
 from ansible_base.lib.utils.bulk import bulk_create_ignoring_conflicts
 from test_app.models import User
 
@@ -39,17 +39,17 @@ def test_all_conflict(count):
 
 def test_later_batch_failure_rolls_back_without_mutating_objects():
     objs = [User(username='first'), User(username='second')]
-    original = QuerySet._insert
+    original = bulk._insert_batch
     calls = 0
 
-    def fail_second(self, *args, **kwargs):
+    def fail_second(*args, **kwargs):
         nonlocal calls
         calls += 1
         if calls == 2:
             raise IntegrityError('later batch failed')
-        return original(self, *args, **kwargs)
+        return original(*args, **kwargs)
 
-    with mock.patch.object(QuerySet, '_insert', fail_second), pytest.raises(IntegrityError):
+    with mock.patch.object(bulk, '_insert_batch', fail_second), pytest.raises(IntegrityError):
         insert(objs, batch_size=1)
     assert not User.objects.filter(username__in=['first', 'second']).exists()
     assert all(obj.pk is None and obj._state.adding and obj._state.db is None for obj in objs)
@@ -59,7 +59,7 @@ def test_write_routing_and_backend_batch_limit():
     objs = [User(username=f'routed-{i}') for i in range(3)]
     with mock.patch('ansible_base.lib.utils.bulk.router.db_for_write', return_value='default') as route:
         with mock.patch.object(connection.ops, 'bulk_batch_size', return_value=1):
-            with mock.patch.object(QuerySet, '_insert', autospec=True, side_effect=QuerySet._insert) as statement:
+            with mock.patch.object(bulk, '_insert_batch', wraps=bulk._insert_batch) as statement:
                 assert len(insert(objs)) == 3
                 assert statement.call_count == 3
     route.assert_called_once_with(User)
@@ -141,3 +141,82 @@ def test_postgres_check_failure_rolls_back_previous_batch():
         finally:
             with connection.schema_editor() as editor:
                 editor.delete_model(CheckedRow)
+
+
+@pytest.fixture(scope="module")
+def event_model(django_db_setup, django_db_blocker):
+    """An event identity includes a foreign key, counter, and partition timestamp."""
+    from django.db import models
+    from django.test.utils import isolate_apps
+
+    with isolate_apps():
+
+        class Event(models.Model):
+            job = models.ForeignKey(User, on_delete=models.CASCADE)
+            counter = models.PositiveIntegerField()
+            job_created = models.DateTimeField()
+            uuid = models.UUIDField()
+            stdout = models.TextField(default='')
+
+            class Meta:
+                app_label = 'bulk_test'
+                constraints = [models.UniqueConstraint(fields=['job', 'counter', 'job_created'], name='bulk_test_event_identity')]
+
+        # Create the test-only table outside each test's rollback transaction.
+        with django_db_blocker.unblock(), connection.schema_editor() as editor:
+            editor.create_model(Event)
+        try:
+            yield Event
+        finally:
+            with django_db_blocker.unblock(), connection.schema_editor() as editor:
+                editor.delete_model(Event)
+
+
+@pytest.mark.parametrize('batch_size', [1, 2, 100])
+@pytest.mark.parametrize('include_uuid', [False, True])
+def test_serialized_event_identities(event_model, batch_size, include_uuid):
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+
+    job = User.objects.create(username='event-job')
+    created = datetime(2032, 1, 1, tzinfo=timezone.utc)
+    event_uuid = uuid4()
+    fields = dict(job_id=job.pk, job_created=created, uuid=event_uuid)
+    event_model.objects.create(counter=1, **fields)
+    # Input values may be JSON strings while RETURNING supplies ints, datetimes, and UUIDs.
+    serialized = dict(job_id=str(job.pk), job_created=created.isoformat(), uuid=str(event_uuid))
+    events = [event_model(counter=str(counter), **serialized) for counter in (1, 2, 2)]
+    # An equivalent timestamp in another time zone must still match the same identity.
+    events[2].job_created = created.astimezone(timezone(timedelta(hours=-5))).isoformat()
+    events.append(event_model(counter='2', **{**serialized, 'job_created': (created + timedelta(days=1)).isoformat()}))
+    identity = ['job_id', 'counter', 'job_created'] + (['uuid'] if include_uuid else [])
+    inserted = bulk_create_ignoring_conflicts(event_model, events, identity_fields=identity, batch_size=batch_size)
+    assert [id(event) for event in inserted] == [id(events[1]), id(events[3])]
+    assert event_model.objects.count() == 3
+    for event in inserted:
+        assert event.pk is not None
+        assert event._state.adding is False
+        assert event._state.db == 'default'
+        assert event_model.objects.get(pk=event.pk).counter == 2
+    assert events[0].pk is None and events[2].pk is None
+    # Matching must not rewrite the caller's field values.
+    assert events[1].job_created == serialized['job_created']
+    assert events[1].counter == '2'
+    assert events[1].uuid == str(event_uuid)
+
+
+def test_unmatched_returned_identity_rolls_back_all_batches():
+    events = [User(username='first'), User(username='second')]
+    original = bulk._insert_batch
+
+    def change_returned_identity(*args, **kwargs):
+        rows = original(*args, **kwargs)
+        if args[1][0].username == 'second':
+            return [(rows[0][0], 'unexpected-identity')]
+        return rows
+
+    with mock.patch.object(bulk, '_insert_batch', side_effect=change_returned_identity):
+        with pytest.raises(ValueError, match='could not be matched'):
+            insert(events, batch_size=1)
+    assert not User.objects.filter(username__in=['first', 'second']).exists()
+    assert all(e.pk is None and e._state.adding and e._state.db is None for e in events)
