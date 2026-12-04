@@ -33,6 +33,12 @@ _SAVEPOINT_FALLBACK_BATCH = 50
 # skips unique conflicts, and the two vendors must agree.
 _UNIQUE_KEY_ERROR_NUMBERS = frozenset((2627, 2601))
 _NATIVE_ERROR_NUMBER_RE = re.compile(r"\((\d+)\)")
+# SQL Server quotes identifiers in message text ('name' or "name"); a number
+# inside those quotes is part of a constraint/table/column name — e.g. a check
+# constraint named [C(2627)] in a 547 message — not the native error number,
+# so the number scan skips quoted segments (the message-shape patterns below
+# are unaffected: their skeletons live outside any quotes).
+_QUOTED_SEGMENT_RE = re.compile(r"'[^']*'|\"[^\"]*\"")
 
 # The mssql_python pip driver (the stack components install when the runtime
 # image carries no system MS ODBC driver) exposes no structured error
@@ -65,9 +71,14 @@ def is_unique_key_violation(exc: BaseException) -> bool:
     while error is not None:
         for arg in getattr(error, "args", ()) or ():
             text = str(arg)
-            for match in _NATIVE_ERROR_NUMBER_RE.finditer(text):
-                if int(match.group(1)) in _UNIQUE_KEY_ERROR_NUMBERS:
-                    return True
+            # _QUOTED_SEGMENT_RE.split drops the quoted spans, leaving the
+            # unquoted segments — the native number "(2627)"/"(2601)" and the
+            # unquoted duplicate-key value "(2627)" both live there; the
+            # latter only ever appears in actual duplicate-key messages.
+            for segment in _QUOTED_SEGMENT_RE.split(text):
+                for match in _NATIVE_ERROR_NUMBER_RE.finditer(segment):
+                    if int(match.group(1)) in _UNIQUE_KEY_ERROR_NUMBERS:
+                        return True
             if any(pattern.search(text) for pattern in _UNIQUE_KEY_MESSAGE_RES):
                 return True
         error = error.__cause__

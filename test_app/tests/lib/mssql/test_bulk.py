@@ -266,6 +266,19 @@ def test_ignore_conflicts_without_row_return_skips_batch_attempt(monkeypatch):
             '"_dup_probe_fk". The conflict occurred in database "master", table "dbo._dup_probe".',
             False,
         ),
+        # A number inside a quoted identifier is part of a constraint name,
+        # not the native error number: a check constraint named [C(2627)] in
+        # a 547 message must not read as a duplicate-key failure.
+        (
+            "(23000) [23000] [Microsoft][ODBC Driver 18 for SQL Server][SQL Server]The INSERT statement conflicted with the CHECK constraint "
+            "'C(2627)'. The conflict occurred in database \"master\", table 'dbo._dup_probe', column 'id'. (547)",
+            False,
+        ),
+        (
+            "(23000) [23000] [Microsoft][ODBC Driver 18 for SQL Server][SQL Server]The INSERT statement conflicted with the CHECK constraint "
+            '"C(2601)". The conflict occurred in database "master", column \'id\'. (547)',
+            False,
+        ),
     ],
 )
 def test_is_unique_key_violation(message, expected):
