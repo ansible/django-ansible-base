@@ -22,7 +22,10 @@ to identify which input instances were skipped.
 
 Identity fields must unambiguously identify the inserted row and retain their
 values during insertion. Include every component of the identity, including
-partition keys. Field names and foreign-key attnames are accepted. This utility
+partition keys. Matching uses Django field preparation, so serialized timestamps,
+integer strings, and UUID strings match their returned Python values without
+rewriting the input instances. Unmatched returned identities raise an error and
+roll back the insertion instead of being silently classified as conflicts. Field names and foreign-key attnames are accepted. This utility
 does not support preassigned primary keys or multi-table inheritance.
 
 The utility selects the write database using Django's router unless `using` is
@@ -36,8 +39,9 @@ outer transaction does not restore Python objects.
 As with Django's `bulk_create`, model `save()` methods and save signals are not
 called. Callers own audit, notification, retry, and duplicate handling.
 
-PostgreSQL and SQLite with RETURNING use Django's private `QuerySet._insert`;
-the utility handles Django's single-row conflict result (`[None]`). SQL Server
+PostgreSQL and SQLite with RETURNING use Django's private `InsertQuery` compiler.
+The utility fetches zero or more rows before applying Django's converters, avoiding
+the singleton-conflict `[None]` conversion failure in `QuerySet._insert`. SQL Server
 uses DAB's existing safe bulk adapter. Other backends must support both conflict
 ignoring and bulk RETURNING or the call raises `NotSupportedError`.
 
