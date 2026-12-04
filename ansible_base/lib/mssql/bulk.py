@@ -33,6 +33,12 @@ _SAVEPOINT_FALLBACK_BATCH = 50
 # skips unique conflicts, and the two vendors must agree.
 _UNIQUE_KEY_ERROR_NUMBERS = frozenset((2627, 2601))
 _NATIVE_ERROR_NUMBER_RE = re.compile(r"\((\d+)\)")
+# SQL Server quotes identifiers in message text ('name' or "name"); a number
+# inside those quotes is part of a constraint/table/column name — e.g. a check
+# constraint named [C(2627)] in a 547 message — not the native error number,
+# so the number scan skips quoted segments (the message-shape patterns below
+# are unaffected: their skeletons live outside any quotes).
+_QUOTED_SEGMENT_RE = re.compile(r"'[^']*'|\"[^\"]*\"")
 
 # The mssql_python pip driver (the stack components install when the runtime
 # image carries no system MS ODBC driver) exposes no structured error
@@ -51,22 +57,37 @@ _UNIQUE_KEY_MESSAGE_RES = (
 )
 
 
-def _is_unique_key_violation(exc: BaseException) -> bool:
+def _text_has_unique_key_error_number(text: str) -> bool:
+    """True when the native duplicate-key error number appears in unquoted text.
+
+    _QUOTED_SEGMENT_RE.split drops the quoted spans, leaving the unquoted
+    segments — the native number "(2627)"/"(2601)" and the unquoted
+    duplicate-key value "(2627)" both live there; the latter only ever
+    appears in actual duplicate-key messages.
+    """
+    for segment in _QUOTED_SEGMENT_RE.split(text):
+        for match in _NATIVE_ERROR_NUMBER_RE.finditer(segment):
+            if int(match.group(1)) in _UNIQUE_KEY_ERROR_NUMBERS:
+                return True
+    return False
+
+
+def is_unique_key_violation(exc: BaseException) -> bool:
     """True when a SQL Server IntegrityError is a duplicate-key failure.
 
-    Two detection mechanisms, tried in order against the exception and its
-    cause chain: the native error number inside message text ("(2627)" /
-    "(2601)", the pyodbc path) and the English message shapes the
-    mssql_python driver emits (AAP-103941).
+    Public name for components that need to classify IntegrityErrors raised
+    outside this module's bulk paths — e.g. AWX's callback receiver treating
+    a duplicate job event as already-stored. Two detection mechanisms, tried
+    in order against the exception and its cause chain: the native error
+    number inside message text ("(2627)" / "(2601)", the pyodbc path) and
+    the English message shapes the mssql_python driver emits (AAP-103941).
     """
     error: BaseException | None = exc
     while error is not None:
         for arg in getattr(error, "args", ()) or ():
-            text = str(arg)
-            for match in _NATIVE_ERROR_NUMBER_RE.finditer(text):
-                if int(match.group(1)) in _UNIQUE_KEY_ERROR_NUMBERS:
-                    return True
-            if any(pattern.search(text) for pattern in _UNIQUE_KEY_MESSAGE_RES):
+            if _text_has_unique_key_error_number(str(arg)):
+                return True
+            if any(pattern.search(str(arg)) for pattern in _UNIQUE_KEY_MESSAGE_RES):
                 return True
         error = error.__cause__
     return False
@@ -177,7 +198,7 @@ class MSSQLSafeQuerySet(models.QuerySet):
                 with transaction.atomic(using=self.db):
                     return super().bulk_create(objs, batch_size=batch_size, ignore_conflicts=False)
             except IntegrityError as exc:
-                if not _is_unique_key_violation(exc):
+                if not is_unique_key_violation(exc):
                     raise
                 logger.warning("bulk_create batch conflicted for %s: %s", self.model.__name__, exc)
         for obj in objs:
@@ -185,7 +206,7 @@ class MSSQLSafeQuerySet(models.QuerySet):
                 with transaction.atomic(using=self.db):
                     created.append(self._bulk_insert_one(obj))
             except IntegrityError as exc:
-                if not _is_unique_key_violation(exc):
+                if not is_unique_key_violation(exc):
                     raise
                 logger.warning("bulk_create row conflicted for %s: %s", self.model.__name__, exc)
         return created
