@@ -9,8 +9,12 @@ from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
 from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
 from opentelemetry.instrumentation.django import DjangoInstrumentor
 from opentelemetry.instrumentation.logging import LoggingInstrumentor
+
+# opentelemetry-sdk 1.46.0 removed LoggingHandler; the instrumentation package
+# provides the replacement.
+from opentelemetry.instrumentation.logging.handler import LoggingHandler
 from opentelemetry.instrumentation.requests import RequestsInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, LogRecordExporter
 from opentelemetry.sdk.resources import SERVICE_NAME, Resource
 from opentelemetry.sdk.trace import TracerProvider
@@ -47,8 +51,9 @@ def _setup_logging(resource: Resource, instrument_non_propagating: bool = True, 
     schedule_delay = getattr(settings, 'ANSIBLE_OBSERVABILITY_BATCH_DELAY_MS', 5000)
     logger_provider.add_log_record_processor(BatchLogRecordProcessor(exporter, schedule_delay_millis=schedule_delay))
 
-    # Integrate with Python's standard logging
-    handler = LoggingHandler(level=logging.NOTSET, logger_provider=logger_provider)
+    # Integrate with Python's standard logging. Keep code attributes enabled to
+    # match the handler previously provided by the OpenTelemetry SDK.
+    handler = LoggingHandler(level=logging.NOTSET, logger_provider=logger_provider, log_code_attributes=True)
     logging.getLogger().addHandler(handler)
 
     if instrument_non_propagating:
@@ -125,4 +130,6 @@ def setup_observability(
     _instrument_psycopg()
     RequestsInstrumentor().instrument(request_hook=outgoing_request_hook)
     _instrument_grpc_server()
-    LoggingInstrumentor().instrument()
+    # The handler above already covers the root logger, so prevent
+    # LoggingInstrumentor from installing a second one and duplicating records.
+    LoggingInstrumentor().instrument(enable_log_auto_instrumentation=False)
