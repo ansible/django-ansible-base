@@ -57,6 +57,21 @@ _UNIQUE_KEY_MESSAGE_RES = (
 )
 
 
+def _text_has_unique_key_error_number(text: str) -> bool:
+    """True when the native duplicate-key error number appears in unquoted text.
+
+    _QUOTED_SEGMENT_RE.split drops the quoted spans, leaving the unquoted
+    segments — the native number "(2627)"/"(2601)" and the unquoted
+    duplicate-key value "(2627)" both live there; the latter only ever
+    appears in actual duplicate-key messages.
+    """
+    for segment in _QUOTED_SEGMENT_RE.split(text):
+        for match in _NATIVE_ERROR_NUMBER_RE.finditer(segment):
+            if int(match.group(1)) in _UNIQUE_KEY_ERROR_NUMBERS:
+                return True
+    return False
+
+
 def is_unique_key_violation(exc: BaseException) -> bool:
     """True when a SQL Server IntegrityError is a duplicate-key failure.
 
@@ -70,16 +85,9 @@ def is_unique_key_violation(exc: BaseException) -> bool:
     error: BaseException | None = exc
     while error is not None:
         for arg in getattr(error, "args", ()) or ():
-            text = str(arg)
-            # _QUOTED_SEGMENT_RE.split drops the quoted spans, leaving the
-            # unquoted segments — the native number "(2627)"/"(2601)" and the
-            # unquoted duplicate-key value "(2627)" both live there; the
-            # latter only ever appears in actual duplicate-key messages.
-            for segment in _QUOTED_SEGMENT_RE.split(text):
-                for match in _NATIVE_ERROR_NUMBER_RE.finditer(segment):
-                    if int(match.group(1)) in _UNIQUE_KEY_ERROR_NUMBERS:
-                        return True
-            if any(pattern.search(text) for pattern in _UNIQUE_KEY_MESSAGE_RES):
+            if _text_has_unique_key_error_number(str(arg)):
+                return True
+            if any(pattern.search(str(arg)) for pattern in _UNIQUE_KEY_MESSAGE_RES):
                 return True
         error = error.__cause__
     return False
