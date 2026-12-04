@@ -19,8 +19,10 @@ def test_plugin_authenticator_view(admin_api_client):
     by_type = {x['type']: x for x in response.data['authenticators']}
     assert 'ansible_base.authentication.authenticator_plugins.ldap' in by_type
     assert 'ansible_base.authentication.authenticator_plugins.local' in by_type
+    assert 'ansible_base.authentication.authenticator_plugins.jwks' not in by_type
     assert by_type['ansible_base.authentication.authenticator_plugins.github']['display_name'] == 'GitHub'
     assert by_type['ansible_base.authentication.authenticator_plugins.oauth_bearer']['display_name'] == 'OAuth Bearer Token'
+    assert 'errors' not in response.data
 
 
 def test_plugin_authenticator_view_import_error(admin_api_client, shut_up_logging, settings):

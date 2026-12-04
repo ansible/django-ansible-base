@@ -20,6 +20,7 @@ from ansible_base.lib.testing.util import delete_authenticator
 from ansible_base.lib.utils.response import get_relative_url
 
 PLUGIN = "ansible_base.authentication.authenticator_plugins.oauth_bearer"
+JWK_PLUGIN = "ansible_base.authentication.authenticator_plugins.jwks"
 
 
 def _token(configuration, **overrides):
@@ -37,7 +38,7 @@ def _token(configuration, **overrides):
 
 def _authenticate(plugin, token):
     with ExitStack() as stack:
-        stack.enter_context(patch(f"{PLUGIN}.CachedJWKClient"))
+        stack.enter_context(patch(f"{JWK_PLUGIN}.CachedJWKClient"))
         stack.enter_context(
             patch(
                 f"{PLUGIN}.decode",
@@ -84,7 +85,7 @@ def test_unknown_audience_returns_a_generic_401(unauthenticated_api_client, seco
 
     get_api_authentication_backends.cache_clear()
     try:
-        with patch(f"{PLUGIN}.CachedJWKClient") as jwk_client:
+        with patch(f"{JWK_PLUGIN}.CachedJWKClient") as jwk_client:
             response = unauthenticated_api_client.get(get_relative_url("user-me"), headers={"Authorization": f"Bearer {token}"})
     finally:
         get_api_authentication_backends.cache_clear()

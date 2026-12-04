@@ -9,6 +9,7 @@ from ansible_base.authentication.bearer_authentication import get_api_authentica
 from ansible_base.lib.utils.response import get_relative_url
 
 PLUGIN = "ansible_base.authentication.authenticator_plugins.oauth_bearer"
+JWK_PLUGIN = "ansible_base.authentication.authenticator_plugins.jwks"
 TOKEN = "external-token-value"
 
 
@@ -28,7 +29,7 @@ def _login(client, decode_effect, jwk_error=None, provision_result=None):
     get_api_authentication_backends.cache_clear()
     try:
         with ExitStack() as stack:
-            jwk_client = stack.enter_context(patch(f"{PLUGIN}.CachedJWKClient"))
+            jwk_client = stack.enter_context(patch(f"{JWK_PLUGIN}.CachedJWKClient"))
             stack.enter_context(patch(f"{PLUGIN}.decode", side_effect=decode_effect))
             if provision_result is not None:
                 stack.enter_context(patch(f"{PLUGIN}.get_or_create_authenticator_user", return_value=provision_result))

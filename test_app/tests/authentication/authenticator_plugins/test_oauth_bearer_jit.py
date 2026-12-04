@@ -13,6 +13,7 @@ from ansible_base.authentication.models import AuthenticatorUser
 from ansible_base.lib.utils.response import get_relative_url
 
 PLUGIN = "ansible_base.authentication.authenticator_plugins.oauth_bearer"
+JWK_PLUGIN = "ansible_base.authentication.authenticator_plugins.jwks"
 
 
 def _claims(configuration, **overrides):
@@ -31,7 +32,7 @@ def _claims(configuration, **overrides):
 def _authenticate(authenticator, claims):
     plugin = AuthenticatorPlugin(database_instance=authenticator)
     with (
-        patch(f"{PLUGIN}.CachedJWKClient") as jwk_client,
+        patch(f"{JWK_PLUGIN}.CachedJWKClient") as jwk_client,
         patch(f"{PLUGIN}.decode", side_effect=[claims, claims]),
     ):
         jwk_client.return_value.get_signing_key_from_jwt.return_value = Mock(key="public-key")
@@ -46,7 +47,7 @@ def test_external_login_provisions_by_email_without_activity_stream(oauth_bearer
     get_api_authentication_backends.cache_clear()
     try:
         with (
-            patch(f"{PLUGIN}.CachedJWKClient") as jwk_client,
+            patch(f"{JWK_PLUGIN}.CachedJWKClient") as jwk_client,
             patch(f"{PLUGIN}.decode", side_effect=[claims, claims]),
         ):
             jwk_client.return_value.get_signing_key_from_jwt.return_value = Mock(key="public-key")
@@ -104,7 +105,7 @@ def test_audience_injection_payloads_never_route_to_a_provider(oauth_bearer_auth
     token = jwt.encode({"iss": oauth_bearer_authenticator.configuration["ISSUER_URL"], "aud": audience}, "routing-only", algorithm="HS256")
     plugin = AuthenticatorPlugin(database_instance=oauth_bearer_authenticator)
 
-    with patch(f"{PLUGIN}.CachedJWKClient") as jwk_client:
+    with patch(f"{JWK_PLUGIN}.CachedJWKClient") as jwk_client:
         assert plugin.authenticate(token=token) is None
 
     jwk_client.assert_not_called()
@@ -124,7 +125,7 @@ def test_unusable_payloads_are_declined_without_a_key_lookup(oauth_bearer_authen
     """A token whose payload cannot yield routing claims is declined before any key lookup (TC-1 N4 and N5)."""
     plugin = AuthenticatorPlugin(database_instance=oauth_bearer_authenticator)
 
-    with patch(f"{PLUGIN}.CachedJWKClient") as jwk_client:
+    with patch(f"{JWK_PLUGIN}.CachedJWKClient") as jwk_client:
         assert plugin.authenticate(token=payload) is None
 
     jwk_client.assert_not_called()
