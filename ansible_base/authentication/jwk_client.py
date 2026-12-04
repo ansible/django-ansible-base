@@ -35,19 +35,19 @@ def build_jwks_ssl_context(verify_ssl: bool) -> ssl.SSLContext | None:
     matching requests' file and OpenSSL hashed-directory support.
     """
     if not verify_ssl:
-        ssl_context = ssl.create_default_context()  # NOSONAR(S5527) -- this context must disable hostname checks for configured local self-signed IdPs.
-        ssl_context.check_hostname = False  # NOSONAR(S5527) -- required with CERT_NONE for configured local self-signed IdPs.
-        ssl_context.verify_mode = ssl.CERT_NONE  # NOSONAR(S4830) -- configured local-development support for self-signed IdPs.
-        return ssl_context
+        unverified_context = ssl.create_default_context()  # NOSONAR(S5527) -- this context must disable hostname checks for configured local self-signed IdPs.
+        unverified_context.check_hostname = False  # NOSONAR(S5527) -- required with CERT_NONE for configured local self-signed IdPs.
+        unverified_context.verify_mode = ssl.CERT_NONE  # NOSONAR(S4830) -- configured local-development support for self-signed IdPs.
+        return unverified_context
 
     ca_bundle = os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE")
     if ca_bundle:
         if os.path.isdir(ca_bundle):
             return ssl.create_default_context(capath=ca_bundle)
         return ssl.create_default_context(cafile=ca_bundle)
-    ssl_context = ssl.create_default_context()
-    ssl_context.load_verify_locations(cafile=certifi.where())
-    return ssl_context
+    verified_context = ssl.create_default_context()
+    verified_context.load_verify_locations(cafile=certifi.where())
+    return verified_context
 
 
 class JWKSFetchTimeoutError(PyJWKClientConnectionError):

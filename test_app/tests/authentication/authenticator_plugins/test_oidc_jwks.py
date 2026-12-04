@@ -267,9 +267,11 @@ def test_jwk_client_honors_verify_ssl(oidc_authenticator, monkeypatch, verify_ss
     if verify_ssl:
         assert client.ssl_context is not None
         assert client.ssl_context.verify_mode == ssl.CERT_REQUIRED
+        assert client.ssl_context.check_hostname is True
     else:
         assert client.ssl_context is not None
         assert client.ssl_context.verify_mode == ssl.CERT_NONE
+        assert client.ssl_context.check_hostname is False
 
 
 @pytest.mark.django_db
@@ -284,6 +286,7 @@ def test_jwk_client_defaults_to_system_trust_and_certifi(oidc_authenticator, mon
     default_context.assert_called_once_with()
     certifi_context = ssl.create_default_context(cafile=certifi.where())
     system_context = ssl.create_default_context()
+    assert client.ssl_context.check_hostname is True
     assert set(certifi_context.get_ca_certs(binary_form=True)) <= set(client.ssl_context.get_ca_certs(binary_form=True))
     assert set(system_context.get_ca_certs(binary_form=True)) <= set(client.ssl_context.get_ca_certs(binary_form=True))
 
@@ -302,6 +305,7 @@ def test_jwk_client_trusts_the_configured_ca_bundle(oidc_authenticator, monkeypa
 
     assert client.ssl_context is not None
     assert client.ssl_context.verify_mode == ssl.CERT_REQUIRED
+    assert client.ssl_context.check_hostname is True
     assert common_name in _loaded_ca_names(client.ssl_context)
 
 
@@ -325,6 +329,7 @@ def test_jwk_client_treats_a_ca_bundle_directory_as_a_capath(oidc_authenticator,
 
     mocked_create_default_context.assert_called_once_with(capath=str(ca_dir))
     assert client.ssl_context.verify_mode == ssl.CERT_REQUIRED
+    assert client.ssl_context.check_hostname is True
 
 
 @pytest.mark.django_db
@@ -336,6 +341,7 @@ def test_jwk_client_ignores_the_ca_bundle_when_verification_is_disabled(oidc_aut
     client = _plugin(oidc_authenticator, VERIFY_SSL=False)._jwk_client()
 
     assert client.ssl_context.verify_mode == ssl.CERT_NONE
+    assert client.ssl_context.check_hostname is False
 
 
 @pytest.mark.django_db
