@@ -51,13 +51,15 @@ _UNIQUE_KEY_MESSAGE_RES = (
 )
 
 
-def _is_unique_key_violation(exc: BaseException) -> bool:
+def is_unique_key_violation(exc: BaseException) -> bool:
     """True when a SQL Server IntegrityError is a duplicate-key failure.
 
-    Two detection mechanisms, tried in order against the exception and its
-    cause chain: the native error number inside message text ("(2627)" /
-    "(2601)", the pyodbc path) and the English message shapes the
-    mssql_python driver emits (AAP-103941).
+    Public name for components that need to classify IntegrityErrors raised
+    outside this module's bulk paths — e.g. AWX's callback receiver treating
+    a duplicate job event as already-stored. Two detection mechanisms, tried
+    in order against the exception and its cause chain: the native error
+    number inside message text ("(2627)" / "(2601)", the pyodbc path) and
+    the English message shapes the mssql_python driver emits (AAP-103941).
     """
     error: BaseException | None = exc
     while error is not None:
@@ -177,7 +179,7 @@ class MSSQLSafeQuerySet(models.QuerySet):
                 with transaction.atomic(using=self.db):
                     return super().bulk_create(objs, batch_size=batch_size, ignore_conflicts=False)
             except IntegrityError as exc:
-                if not _is_unique_key_violation(exc):
+                if not is_unique_key_violation(exc):
                     raise
                 logger.warning("bulk_create batch conflicted for %s: %s", self.model.__name__, exc)
         for obj in objs:
@@ -185,7 +187,7 @@ class MSSQLSafeQuerySet(models.QuerySet):
                 with transaction.atomic(using=self.db):
                     created.append(self._bulk_insert_one(obj))
             except IntegrityError as exc:
-                if not _is_unique_key_violation(exc):
+                if not is_unique_key_violation(exc):
                     raise
                 logger.warning("bulk_create row conflicted for %s: %s", self.model.__name__, exc)
         return created
