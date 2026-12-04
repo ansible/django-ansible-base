@@ -9,6 +9,7 @@ from typing import Any, TypeVar
 from django.db import NotSupportedError, connections, router, transaction
 from django.db.models import Field, Model
 from django.db.models.constants import OnConflict
+from django.db.models.sql import InsertQuery
 
 from ansible_base.lib.mssql.bulk import MSSQLSafeQuerySet
 
@@ -34,17 +35,20 @@ def _validate_insert(model: type[ModelT], objs: list[ModelT], identity_fields: S
     return identity
 
 
-def _match_returned_rows(objs: list[ModelT], rows: Iterable[Sequence[Any] | None], identity: Sequence[Field]) -> Iterator[tuple[ModelT, Any]]:
+def _match_returned_rows(objs: list[ModelT], rows: Iterable[Sequence[Any]], identity: Sequence[Field]) -> Iterator[tuple[ModelT, Any]]:
     """Match returned primary keys to input objects, consuming each key once."""
     returned = defaultdict(deque)
     for row in rows:
-        # Django's single-row fetchone() path returns [None] on conflict.
-        if row is not None:
-            returned[tuple(row[1:])].append(row[0])
+        returned[tuple(field.get_prep_value(value) for field, value in zip(identity, row[1:]))].append(row[0])
     for obj in objs:
-        key = tuple(getattr(obj, field.attname) for field in identity)
-        if returned[key]:
-            yield obj, returned[key].popleft()
+        # Django accepts serialized field values without changing the instance.
+        # Compare prepared values so, e.g., an ISO timestamp matches RETURNING's datetime.
+        key = tuple(field.get_prep_value(getattr(obj, field.attname)) for field in identity)
+        if pks := returned.get(key):
+            yield obj, pks.popleft()
+    if any(returned.values()):
+        # Still inside the insert savepoint: roll back rather than report inserted rows as conflicts.
+        raise ValueError('Returned rows could not be matched to input identities.')
 
 
 def _insert_mssql(model: type[ModelT], objs: list[ModelT], *, using: str, batch_size: int | None) -> list[ModelT]:
@@ -60,12 +64,28 @@ def _insert_mssql(model: type[ModelT], objs: list[ModelT], *, using: str, batch_
         raise
 
 
+def _insert_batch(model: type[ModelT], objs: list[ModelT], fields: list[Field], returning_fields: list[Field], using: str) -> list[Sequence[Any]]:
+    """Use Django's insert compiler, fetching zero or more rows before conversion."""
+    query = InsertQuery(model, on_conflict=OnConflict.IGNORE)
+    query.insert_values(fields, objs, raw=False)
+    compiler = query.get_compiler(using=using)
+    compiler.returning_fields = returning_fields
+    rows = []
+    with connections[using].cursor() as cursor:
+        for sql, params in compiler.as_sql():
+            cursor.execute(sql, params)
+            # Django's execute_sql() wraps fetchone() in [None] for a singleton
+            # conflict, which crashes its converters for datetime/UUID identities.
+            rows.extend(cursor.fetchall())
+    cols = [field.get_col(model._meta.db_table) for field in returning_fields]
+    return list(compiler.apply_converters(rows, compiler.get_converters(cols)))
+
+
 def _insert_returning(model: type[ModelT], objs: list[ModelT], identity: Sequence[Field], *, using: str, batch_size: int | None) -> list[ModelT]:
     """Insert all batches atomically, then populate successful objects' state."""
     opts = model._meta
     fields = [f for f in opts.concrete_fields if not f.generated and f is not opts.pk]
     returning_fields = [opts.pk, *identity]
-    queryset = model._default_manager.using(using)
     size = max(connections[using].ops.bulk_batch_size(fields, objs), 1)
     if batch_size is not None:
         size = min(size, batch_size)
@@ -75,7 +95,7 @@ def _insert_returning(model: type[ModelT], objs: list[ModelT], identity: Sequenc
     with transaction.atomic(using=using):
         for start in range(0, len(objs), size):
             batch = objs[start : start + size]
-            rows = queryset._insert(batch, fields=fields, returning_fields=returning_fields, on_conflict=OnConflict.IGNORE, using=using)
+            rows = _insert_batch(model, batch, fields, returning_fields, using)
             inserted.extend(_match_returned_rows(batch, rows, identity))
 
     # Defer these mutations until every batch has succeeded.
