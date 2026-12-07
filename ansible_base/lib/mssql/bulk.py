@@ -138,8 +138,8 @@ class MSSQLSafeQuerySet(models.QuerySet):
             )
         if ignore_conflicts and not connection.features.supports_ignore_conflicts:
             # All-or-nothing, like a native ON CONFLICT DO NOTHING statement:
-            # without the outer atomic, the per-row fallback below would commit
-            # each row separately, leaving rows before a later error committed.
+            # without the outer atomic, the fallback below would commit each
+            # attempt separately, leaving rows before a later error committed.
             with transaction.atomic(using=self.db):
                 return self._bulk_create_ignoring_conflicts(objs, batch_size)
         if not ignore_conflicts and not connection.features.can_return_rows_from_bulk_insert:

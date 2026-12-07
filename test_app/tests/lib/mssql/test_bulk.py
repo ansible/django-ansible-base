@@ -114,7 +114,7 @@ def test_bulk_create_update_conflicts_not_special_cased(monkeypatch):
     spy.assert_called_once()
 
 
-def test_bulk_create_ignoring_conflicts_retries_per_row_after_batch_failure(monkeypatch):
+def test_bulk_create_ignoring_conflicts_recovers_insertable_rows_after_batch_failure(monkeypatch):
     queryset, fake = make_queryset(monkeypatch, can_return_rows=True, supports_ignore_conflicts=False)
     atomic = patch_atomic(monkeypatch)
     spy = patch_super_bulk_create(monkeypatch, side_effect=IntegrityError("(2627) batch conflicted"))
@@ -187,10 +187,10 @@ def test_bulk_create_ignoring_conflicts_skips_conflicting_singletons_during_bise
     assert queryset._insert.call_count == 2
 
 
-def test_bulk_create_ignoring_conflicts_retries_per_row_after_numberless_batch_failure(monkeypatch):
+def test_bulk_create_ignoring_conflicts_recovers_insertable_rows_after_numberless_batch_failure(monkeypatch):
     """The mssql_python driver reports a multi-row INSERT's duplicate key with
-    no native error number (AAP-103941); the batch must still fall back to
-    per-row inserts, skipping only the conflicting rows."""
+    no native error number (AAP-103941); the batch must still be retried by
+    bisection, skipping only the rows that conflict at singleton size."""
     queryset, fake = make_queryset(monkeypatch, can_return_rows=True, supports_ignore_conflicts=False)
     patch_atomic(monkeypatch)
     message = (
