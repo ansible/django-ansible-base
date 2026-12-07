@@ -78,7 +78,7 @@ def test_external_oauth_token_authenticates_after_pat_creation_is_disabled(oauth
     get_api_authentication_backends.cache_clear()
     try:
         with (
-            mock.patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+            mock.patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client,
             mock.patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.decode", side_effect=[claims, claims]),
             mock.patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.get_or_create_authenticator_user", return_value=(user, Mock(), True)),
             mock.patch(

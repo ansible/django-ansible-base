@@ -101,6 +101,14 @@ class Authenticator(UniqueNamedCommonModel):  # type: ignore[django-manager-miss
             }
             transaction.on_commit(lambda: authenticator.configuration_updated(**callback_kwargs))
 
+        if previous_modified is not None and previous_modified != self.modified:
+            transaction.on_commit(
+                lambda: authenticator.authenticator_updated(
+                    authenticator_id=self.pk,
+                    previous_modified=previous_modified,
+                )
+            )
+
     def __str__(self):
         return self.name
 

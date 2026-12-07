@@ -122,6 +122,18 @@ class AbstractAuthenticatorPlugin:
         commits, so callbacks never observe rolled-back configuration.
         """
 
+    def authenticator_updated(
+        self,
+        *,
+        authenticator_id: int,
+        previous_modified: object,
+    ) -> None:
+        """React to a committed authenticator update that moves its persisted version.
+
+        Unlike ``configuration_updated``, this also covers saves that change
+        non-configuration fields such as ``enabled``.
+        """
+
     def update_if_needed(self, database_authenticator: Authenticator) -> None:
         if not self.database_instance or self.database_instance.modified != database_authenticator.modified:
             if self.database_instance:

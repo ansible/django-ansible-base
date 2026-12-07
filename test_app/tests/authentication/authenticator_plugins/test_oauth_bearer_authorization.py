@@ -10,6 +10,7 @@ from ansible_base.authentication.models import AuthenticatorUser
 from ansible_base.lib.utils.response import get_relative_url
 
 PLUGIN = "ansible_base.authentication.authenticator_plugins.oauth_bearer"
+JWK_PLUGIN = "ansible_base.authentication.authenticator_plugins.jwks"
 
 
 def _claims(configuration, **overrides):
@@ -28,7 +29,7 @@ def _claims(configuration, **overrides):
 def _authenticate(authenticator, claims):
     plugin = AuthenticatorPlugin(database_instance=authenticator)
     with ExitStack() as stack:
-        jwk_client = stack.enter_context(patch(f"{PLUGIN}.CachedJWKClient"))
+        jwk_client = stack.enter_context(patch(f"{JWK_PLUGIN}.CachedJWKClient"))
         stack.enter_context(patch(f"{PLUGIN}.decode", side_effect=[claims, claims]))
         jwk_client.return_value.get_signing_key_from_jwt.return_value = Mock(key="public-key")
         return plugin.authenticate(token="external-token")
@@ -54,7 +55,7 @@ def test_valid_identity_without_permission_is_forbidden(oauth_bearer_authenticat
     get_api_authentication_backends.cache_clear()
     try:
         with ExitStack() as stack:
-            jwk_client = stack.enter_context(patch(f"{PLUGIN}.CachedJWKClient"))
+            jwk_client = stack.enter_context(patch(f"{JWK_PLUGIN}.CachedJWKClient"))
             stack.enter_context(patch(f"{PLUGIN}.decode", side_effect=[claims, claims]))
             jwk_client.return_value.get_signing_key_from_jwt.return_value = Mock(key="public-key")
             response = unauthenticated_api_client.post(
