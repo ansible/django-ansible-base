@@ -234,7 +234,7 @@ class MSSQLSafeQuerySet(models.QuerySet):
                 with transaction.atomic(using=self.db):
                     return [self._bulk_insert_one(objs[0])]
             except IntegrityError as exc:
-                if not _is_unique_key_violation(exc):
+                if not is_unique_key_violation(exc):
                     raise
                 logger.warning("bulk_create skipped conflicting row for %s: %s", self.model.__name__, exc)
                 return []
@@ -242,7 +242,7 @@ class MSSQLSafeQuerySet(models.QuerySet):
             with transaction.atomic(using=self.db):
                 return super().bulk_create(objs, batch_size=batch_size, ignore_conflicts=False)
         except IntegrityError as exc:
-            if not _is_unique_key_violation(exc):
+            if not is_unique_key_violation(exc):
                 raise
             logger.info("bulk_create bisecting conflicted batch of %d %s rows", len(objs), self.model.__name__)
             return self._bulk_create_bisecting_conflicts(objs, batch_size)
