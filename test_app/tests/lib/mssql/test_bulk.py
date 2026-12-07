@@ -114,7 +114,7 @@ def test_bulk_create_update_conflicts_not_special_cased(monkeypatch):
     spy.assert_called_once()
 
 
-def test_bulk_create_ignoring_conflicts_retries_per_row_after_batch_failure(monkeypatch):
+def test_bulk_create_ignoring_conflicts_recovers_insertable_rows_after_batch_failure(monkeypatch):
     queryset, fake = make_queryset(monkeypatch, can_return_rows=True, supports_ignore_conflicts=False)
     atomic = patch_atomic(monkeypatch)
     spy = patch_super_bulk_create(monkeypatch, side_effect=IntegrityError("(2627) batch conflicted"))
@@ -132,10 +132,65 @@ def test_bulk_create_ignoring_conflicts_retries_per_row_after_batch_failure(monk
     assert all(c == call(using="default") for c in atomic.call_args_list)
 
 
-def test_bulk_create_ignoring_conflicts_retries_per_row_after_numberless_batch_failure(monkeypatch):
+def test_bulk_create_ignoring_conflicts_bisects_instead_of_degrading_to_per_row(monkeypatch):
+    """AAP-102750: one conflict must not demote the whole batch to single-row
+    inserts. A failed batch splits in half and each half retries as a multi-row
+    statement; only rows that conflict at singleton size are skipped."""
+    queryset, _ = make_queryset(monkeypatch, can_return_rows=True, supports_ignore_conflicts=False)
+    patch_atomic(monkeypatch)
+    objs = [make_event(f"evt-{i}") for i in range(8)]
+    first_half, second_half = objs[:4], objs[4:]
+    spy = patch_super_bulk_create(
+        monkeypatch,
+        side_effect=[
+            IntegrityError("(2627) batch conflicted"),
+            first_half,
+            IntegrityError("(2601) second half conflicted"),
+            second_half[:2],
+            second_half[2:],
+        ],
+    )
+    queryset._insert = Mock()
+
+    result = queryset.bulk_create(objs, ignore_conflicts=True)
+
+    assert result == objs
+    # whole batch, then the successful half, then the failed half's two quarters
+    assert spy.call_count == 5
+    # the defining assertion: no per-row inserts at all
+    queryset._insert.assert_not_called()
+
+
+def test_bulk_create_ignoring_conflicts_skips_conflicting_singletons_during_bisection(monkeypatch):
+    """Bisection bottoms out at singletons: a row that still conflicts on its
+    own is the conflicting row and is skipped; its batch-mates insert."""
+    queryset, _ = make_queryset(monkeypatch, can_return_rows=True, supports_ignore_conflicts=False)
+    patch_atomic(monkeypatch)
+    a, b, c, d = (make_event(name) for name in "abcd")
+    spy = patch_super_bulk_create(
+        monkeypatch,
+        side_effect=[
+            IntegrityError("(2627) batch conflicted"),
+            IntegrityError("(2601) first half conflicted"),
+            [c, d],
+        ],
+    )
+    queryset._insert = Mock(side_effect=[[(1,)], IntegrityError("(2601) duplicate")])
+
+    result = queryset.bulk_create([a, b, c, d], ignore_conflicts=True)
+
+    assert result == [a, c, d]
+    assert a.id == 1
+    assert b.id is None
+    # whole batch, failed first half, successful second half; singletons go through _insert
+    assert spy.call_count == 3
+    assert queryset._insert.call_count == 2
+
+
+def test_bulk_create_ignoring_conflicts_recovers_insertable_rows_after_numberless_batch_failure(monkeypatch):
     """The mssql_python driver reports a multi-row INSERT's duplicate key with
-    no native error number (AAP-103941); the batch must still fall back to
-    per-row inserts, skipping only the conflicting rows."""
+    no native error number (AAP-103941); the batch must still be retried by
+    bisection, skipping only the rows that conflict at singleton size."""
     queryset, fake = make_queryset(monkeypatch, can_return_rows=True, supports_ignore_conflicts=False)
     patch_atomic(monkeypatch)
     message = (
@@ -148,7 +203,9 @@ def test_bulk_create_ignoring_conflicts_retries_per_row_after_numberless_batch_f
 
     result = queryset.bulk_create(objs, ignore_conflicts=True)
 
-    spy.assert_called_once_with(objs, batch_size=None, ignore_conflicts=False)
+    # the whole batch, then each 2-row half retried before splitting to singletons
+    assert spy.call_count == 3
+    assert spy.call_args_list[0] == call(objs, batch_size=None, ignore_conflicts=False)
     assert result == [objs[0], objs[2]]
     assert [obj.id for obj in objs] == [1, None, 2, None]
 
@@ -163,6 +220,39 @@ def test_bulk_create_ignoring_conflicts_reraises_non_unique_integrity_errors(mon
 
     with pytest.raises(IntegrityError, match="547"):
         queryset.bulk_create([obj], ignore_conflicts=True)
+
+
+def test_bulk_create_ignoring_conflicts_reraises_non_unique_errors_during_bisection(monkeypatch):
+    "A non-duplicate IntegrityError surfacing inside a bisection fragment propagates."
+    queryset, _ = make_queryset(monkeypatch, can_return_rows=True, supports_ignore_conflicts=False)
+    patch_atomic(monkeypatch)
+    objs = [make_event(name) for name in "abcd"]
+    spy = patch_super_bulk_create(
+        monkeypatch,
+        side_effect=[
+            IntegrityError("(2627) batch conflicted"),
+            IntegrityError("(547) first half conflicted with the FOREIGN KEY constraint"),
+        ],
+    )
+    queryset._insert = Mock()
+
+    with pytest.raises(IntegrityError, match="547"):
+        queryset.bulk_create(objs, ignore_conflicts=True)
+
+    # whole batch, then the failing first half
+    assert spy.call_count == 2
+    queryset._insert.assert_not_called()
+
+
+def test_bulk_create_attempt_ignoring_conflicts_empty_fragment_returns_no_rows(monkeypatch):
+    "The empty-fragment guard returns no rows without touching the database."
+    queryset, _ = make_queryset(monkeypatch, can_return_rows=True, supports_ignore_conflicts=False)
+    patch_atomic(monkeypatch)
+    spy = patch_super_bulk_create(monkeypatch)
+
+    assert queryset._bulk_create_attempt_ignoring_conflicts([], batch_size=None) == []
+
+    spy.assert_not_called()
 
 
 def test_bulk_create_ignoring_conflicts_propagates_other_errors(monkeypatch):
@@ -570,7 +660,8 @@ class TestMultiRowInsertIgnoringConflicts:
     attempt is one multi-row INSERT (``return_rows_bulk_insert`` is on by
     default); a single conflicting row rejects the whole statement, and the
     duplicate-key detector must classify that statement-level error so the
-    per-row retry can skip only the conflicting rows.
+    bisection fallback can retry in multi-row statements, skipping only the
+    rows that conflict at singleton size.
     """
 
     table = ExampleEvent._meta.db_table
@@ -589,9 +680,11 @@ class TestMultiRowInsertIgnoringConflicts:
         assert row_counts[0] == len(objs)
         if connection.vendor == "microsoft":
             # SQL Server rejects the whole statement on one duplicate; the
-            # detector recognizes it, and the fallback retries row by row.
+            # detector recognizes it, and the fallback bisects (AAP-102750):
+            # [a, b] succeeds as a 2-row statement, [taken, c, d] fails and
+            # splits into the skipped singleton [taken] and [c, d].
             assert len(batch_conflict_warnings(caplog)) == 1
-            assert row_counts[1:] == [1] * len(objs)
+            assert row_counts[1:] == [2, 3, 1, 2]
             created = [obj for obj in objs if obj.name != "mr-taken"]
             assert all(obj.pk is not None and obj._state.adding is False for obj in created)
         assert self.names("mr-") == ["mr-a", "mr-b", "mr-c", "mr-d", "mr-taken"]
@@ -605,7 +698,12 @@ class TestMultiRowInsertIgnoringConflicts:
 
         assert row_counts[0] == len(objs)
         if connection.vendor == "microsoft":
+            # bisection: [x, y] succeeds; [x, z, y] fails and splits into the
+            # skipped duplicate [x] and [z, y] — which fails again, because y
+            # duplicates the first half's y — and splits into [z] and the
+            # skipped [y]
             assert len(batch_conflict_warnings(caplog)) == 1
+            assert row_counts[1:] == [2, 3, 1, 2, 1, 1]
             assert [obj.pk is not None for obj in objs] == [True, True, False, True, False]
         assert self.names("dup-") == ["dup-x", "dup-y", "dup-z"]
 
@@ -621,9 +719,10 @@ class TestMultiRowInsertIgnoringConflicts:
         if connection.vendor == "microsoft":
             # The first statement succeeded, but the batch attempt is one
             # savepoint: the second statement's conflict rolls both back, and
-            # the per-row retry re-inserts all six rows.
+            # bisection re-inserts all six rows — [a, b, c] as one statement,
+            # then [taken, d, e] splitting into the skipped singleton and [d, e].
             assert len(batch_conflict_warnings(caplog)) == 1
-            assert row_counts[2:] == [1] * len(objs)
+            assert row_counts[2:] == [3, 3, 1, 2]
         assert self.names("mb-") == ["mb-a", "mb-b", "mb-c", "mb-d", "mb-e", "mb-taken"]
 
     @skipUnless(connection.vendor == "microsoft", "MS SQL Server only: PostgreSQL FKs are DEFERRABLE, checked at COMMIT")
