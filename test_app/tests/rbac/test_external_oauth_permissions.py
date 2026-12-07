@@ -14,6 +14,7 @@ from ansible_base.lib.utils.response import get_relative_url
 from test_app.models import Inventory, Organization
 
 PLUGIN = "ansible_base.authentication.authenticator_plugins.oauth_bearer"
+JWK_PLUGIN = "ansible_base.authentication.authenticator_plugins.jwks"
 
 
 def _claims(configuration, email=None, **extra):
@@ -49,7 +50,7 @@ def _external_request(client, authenticator, email, url, **extra):
     get_api_authentication_backends.cache_clear()
     try:
         with ExitStack() as stack:
-            jwk_client = stack.enter_context(patch(f"{PLUGIN}.CachedJWKClient"))
+            jwk_client = stack.enter_context(patch(f"{JWK_PLUGIN}.CachedJWKClient"))
             stack.enter_context(patch(f"{PLUGIN}.decode", side_effect=lambda _token, **_kwargs: claims))
             jwk_client.return_value.get_signing_key_from_jwt.return_value = Mock(key="public-key")
             return client.get(url, headers={"Authorization": "Bearer external-token"})
