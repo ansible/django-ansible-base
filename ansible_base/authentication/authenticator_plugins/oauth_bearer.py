@@ -1,5 +1,4 @@
 import logging
-import ssl
 import warnings
 from typing import Any
 
@@ -14,6 +13,7 @@ from rest_framework.serializers import ValidationError
 from urllib3.exceptions import InsecureRequestWarning
 
 from ansible_base.authentication.authenticator_plugins.base import AbstractAuthenticatorPlugin, BaseAuthenticatorConfiguration
+from ansible_base.authentication.authenticator_plugins.jwks import JWKSAuthenticatorMixin, JWKSConfigurationMixin
 from ansible_base.authentication.bearer_authentication import BearerAuthenticationResult, BearerTokenValidationError, ScopedBearerToken
 from ansible_base.authentication.jwk_client import CachedJWKClient
 from ansible_base.authentication.utils.authentication import get_or_create_authenticator_user, get_social_auth_setting
@@ -30,7 +30,6 @@ OIDC_DISCOVERY_PATH = "/.well-known/openid-configuration"
 OIDC_DISCOVERY_TIMEOUT_SETTING = "ANSIBLE_BASE_EXTERNAL_OAUTH_DISCOVERY_TIMEOUT"
 OIDC_DISCOVERY_TIMEOUT_DEFAULT = 5
 OIDC_DISCOVERY_LOG_BODY_MAX = 512
-DEFAULT_JWKS_URL_TIMEOUT = 5
 
 _BASELINE_ATTRIBUTES = [
     "email",
@@ -173,7 +172,7 @@ def apply_oidc_discovery(attrs: dict[str, Any]) -> dict[str, Any]:
     return attrs
 
 
-class OAuthBearerConfiguration(BaseAuthenticatorConfiguration):
+class OAuthBearerConfiguration(JWKSConfigurationMixin, BaseAuthenticatorConfiguration):
     documentation_url = "https://openid.net/specs/openid-connect-discovery-1_0.html"
 
     ISSUER_URL = URLField(
@@ -195,14 +194,6 @@ class OAuthBearerConfiguration(BaseAuthenticatorConfiguration):
         schemes=["https"],
         allow_plain_hostname=True,
         ui_field_label=_("JWKS URI"),
-    )
-
-    JWKS_URL_TIMEOUT = IntegerField(
-        help_text=_("Timeout for JWKS URL requests in seconds."),
-        default=DEFAULT_JWKS_URL_TIMEOUT,
-        allow_null=False,
-        validators=[MinValueValidator(1), MaxValueValidator(300)],
-        ui_field_label=_("JWKS URL Timeout"),
     )
 
     USERINFO_URL_TIMEOUT = IntegerField(
@@ -240,17 +231,6 @@ class OAuthBearerConfiguration(BaseAuthenticatorConfiguration):
     )
 
     # Min 0 (no cache) / default 3600 come from the ANSTRAT-1611 P1 configuration schema.
-    JWKS_CACHE_TIMEOUT = IntegerField(
-        help_text=_(
-            "How long to cache JWKS keys, in seconds. Minimum 0 (cache disabled); this makes a JWKS call for every request. "
-            "No maximum — longer TTLs are fine for stable IdPs; token validation refreshes keys on signature failure so rotation still works."
-        ),
-        default=3600,
-        allow_null=False,
-        validators=[MinValueValidator(0)],
-        ui_field_label=_("JWKS Cache Timeout (seconds)"),
-    )
-
     ID_KEY = CharField(
         help_text=_(
             "JWT claim key used to resolve the external identity. "
@@ -447,26 +427,13 @@ def _append_unique_claim(attributes: list[str], claim: Any) -> None:
             attributes.append(claim)
 
 
-class AuthenticatorPlugin(AbstractAuthenticatorPlugin):
+class AuthenticatorPlugin(JWKSAuthenticatorMixin, AbstractAuthenticatorPlugin):
     configuration_class = OAuthBearerConfiguration
     type = "oauth_bearer"
     display_name = _("OAuth Bearer Token")
     category = "api_auth"
     logger = logger
     configuration_encrypted_fields = []
-
-    def configuration_updated(
-        self,
-        *,
-        authenticator_id: int,
-        previous_configuration: dict,
-        previous_modified: object,
-        configuration: dict,
-        modified: object,
-    ) -> None:
-        """Invalidate superseded JWKS state when the cache policy changes."""
-        if previous_configuration.get("JWKS_CACHE_TIMEOUT", 3600) != configuration.get("JWKS_CACHE_TIMEOUT", 3600):
-            CachedJWKClient.invalidate_cache_namespace(f"authenticator:{authenticator_id}:{previous_modified.isoformat()}")
 
     def get_login_url(self, authenticator: Any) -> None:
         """Return no login URL because bearer authentication has no browser redirect flow."""
@@ -718,24 +685,6 @@ class AuthenticatorPlugin(AbstractAuthenticatorPlugin):
         granted_scopes = frozenset(user_scopes)
         logger.debug(f"OAuth Bearer authenticator {self.database_instance.name} mapped scope claim {scope_key} to API scopes {sorted(granted_scopes)}")
         return granted_scopes
-
-    def _build_jwk_client(self, jwks_uri: str, configuration: dict[str, Any]) -> CachedJWKClient:
-        """Create a JWKS client using the provider's explicit TLS and timeout settings."""
-        ssl_context = None
-        if not configuration.get("VERIFY_SSL", True):
-            # This is retained for local development against self-signed IdPs;
-            # production endpoints are still constrained to HTTPS by schema validation.
-            ssl_context = ssl.create_default_context()  # NOSONAR(S5527) -- this context must disable hostname checks for configured local self-signed IdPs.
-            ssl_context.check_hostname = False  # NOSONAR(S5527) -- required with CERT_NONE for configured local self-signed IdPs.
-            ssl_context.verify_mode = ssl.CERT_NONE  # NOSONAR(S4830) -- configured local-development support for self-signed IdPs.
-
-        return CachedJWKClient(
-            jwks_uri,
-            cache_namespace=f"authenticator:{self.database_instance.pk}:{self.database_instance.modified.isoformat()}",
-            lifespan=configuration.get("JWKS_CACHE_TIMEOUT", 3600),
-            timeout=configuration.get("JWKS_URL_TIMEOUT", DEFAULT_JWKS_URL_TIMEOUT),
-            ssl_context=ssl_context,
-        )
 
     def _signing_key_for_token(self, jwk_client: CachedJWKClient, token: str) -> PyJWK:
         """Look up the token key and translate provider errors into safe API failures."""

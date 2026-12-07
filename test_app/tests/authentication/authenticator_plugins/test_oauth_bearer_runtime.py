@@ -9,12 +9,13 @@ import pytest
 import requests
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from django.conf import settings
+from django.core.cache import cache
 from django.test import override_settings
 from urllib3.exceptions import InsecureRequestWarning
 
 from ansible_base.authentication.authenticator_plugins.oauth_bearer import AuthenticatorPlugin
 from ansible_base.authentication.bearer_authentication import BearerTokenValidationError
-from ansible_base.authentication.jwk_client import JWKSFetchTimeoutError
+from ansible_base.authentication.jwk_client import CachedJWKClient, JWKSFetchTimeoutError
 
 
 def _claims(configuration, **overrides):
@@ -38,35 +39,32 @@ def _social_auth_settings():
     return {"SOCIAL_AUTH_USERNAME_IS_FULL_EMAIL": settings.SOCIAL_AUTH_USERNAME_IS_FULL_EMAIL}
 
 
-def test_oauth_bearer_plugin_invalidates_previous_jwks_namespace_when_cache_timeout_changes():
+def test_oauth_bearer_plugin_invalidates_previous_jwks_namespace_on_save():
     plugin = AuthenticatorPlugin()
     previous_modified = datetime(2026, 11, 6, 12, 0, tzinfo=timezone.utc)
 
-    with patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient.invalidate_cache_namespace") as invalidate:
-        plugin.configuration_updated(
-            authenticator_id=7,
-            previous_configuration={"JWKS_CACHE_TIMEOUT": 3600},
-            previous_modified=previous_modified,
-            configuration={"JWKS_CACHE_TIMEOUT": 0},
-            modified=datetime(2026, 11, 6, 12, 1, tzinfo=timezone.utc),
-        )
+    with patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient.invalidate_cache_namespace") as invalidate:
+        plugin.authenticator_updated(authenticator_id=7, previous_modified=previous_modified)
 
     invalidate.assert_called_once_with("authenticator:7:2026-11-06T12:00:00+00:00")
 
 
-def test_oauth_bearer_plugin_keeps_jwks_namespace_when_cache_timeout_is_unchanged():
-    plugin = AuthenticatorPlugin()
+def test_oauth_bearer_plugin_invalidates_uri_scoped_jwks_entries_on_save():
+    previous_modified = datetime(2026, 11, 6, 12, 0, tzinfo=timezone.utc)
+    family = f"authenticator:7:{previous_modified.isoformat()}"
+    jwks_uri = "https://old-idp.example.com/keys"
+    client = CachedJWKClient(jwks_uri, cache_namespace=f"{family}:{jwks_uri}", cache_family=family)
+    jwk = {"kty": "oct", "k": "c2VjcmV0", "kid": "key-id", "alg": "HS256"}
 
-    with patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient.invalidate_cache_namespace") as invalidate:
-        plugin.configuration_updated(
-            authenticator_id=7,
-            previous_configuration={"JWKS_CACHE_TIMEOUT": 300},
-            previous_modified=datetime(2026, 11, 6, 12, 0, tzinfo=timezone.utc),
-            configuration={"JWKS_CACHE_TIMEOUT": 300},
-            modified=datetime(2026, 11, 6, 12, 1, tzinfo=timezone.utc),
-        )
+    cache.set(client._jwk_set_cache_key, {"keys": [jwk]}, timeout=client.cache_timeout)
+    cache.set(client._jwk_set_key_ids_cache_key, ["key-id"], timeout=client.cache_timeout)
+    cache.set(client._signing_key_cache_key("key-id"), jwk, timeout=client.cache_timeout)
 
-    invalidate.assert_not_called()
+    AuthenticatorPlugin().authenticator_updated(authenticator_id=7, previous_modified=previous_modified)
+
+    assert cache.get(client._jwk_set_cache_key) is None
+    assert cache.get(client._jwk_set_key_ids_cache_key) is None
+    assert cache.get(client._signing_key_cache_key("key-id")) is None
 
 
 @pytest.mark.parametrize(
@@ -88,7 +86,7 @@ def test_oauth_bearer_plugin_profile_claim_value(user_field, claim_key, claims, 
 
 def _authenticate_signed_token(plugin, token, public_key):
     with (
-        patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+        patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client,
         patch(
             "ansible_base.authentication.authenticator_plugins.oauth_bearer.get_or_create_authenticator_user",
             return_value=(Mock(is_active=False), Mock(), False),
@@ -119,9 +117,14 @@ def test_oauth_bearer_plugin_validates_token_and_updates_claims(oauth_bearer_aut
         "groups": ["operators", 3],
         "scope": "read",
     }
+    ssl_context = Mock()
 
     with (
-        patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+        patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client,
+        patch(
+            "ansible_base.authentication.authenticator_plugins.jwks.build_jwks_ssl_context",
+            return_value=ssl_context,
+        ),
         patch(
             "ansible_base.authentication.authenticator_plugins.oauth_bearer.decode",
             return_value=claims,
@@ -147,10 +150,14 @@ def test_oauth_bearer_plugin_validates_token_and_updates_claims(oauth_bearer_aut
 
     jwk_client.assert_called_once_with(
         oauth_bearer_authenticator.configuration["JWKS_URI"],
-        cache_namespace=f"authenticator:{oauth_bearer_authenticator.pk}:{oauth_bearer_authenticator.modified.isoformat()}",
+        cache_namespace=(
+            f"authenticator:{oauth_bearer_authenticator.pk}:{oauth_bearer_authenticator.modified.isoformat()}:"
+            f"{oauth_bearer_authenticator.configuration['JWKS_URI']}"
+        ),
+        cache_family=f"authenticator:{oauth_bearer_authenticator.pk}:{oauth_bearer_authenticator.modified.isoformat()}",
         lifespan=oauth_bearer_authenticator.configuration["JWKS_CACHE_TIMEOUT"],
         timeout=oauth_bearer_authenticator.configuration["JWKS_URL_TIMEOUT"],
-        ssl_context=None,
+        ssl_context=ssl_context,
     )
     assert decode_token.call_count == 2
     assert decode_token.call_args_list[1].kwargs == {
@@ -242,9 +249,14 @@ def test_oauth_bearer_plugin_defaults_missing_optional_configuration_for_existin
     signing_key = Mock(key="public-key")
     user = Mock(is_active=True, username="external-user")
     claims = {"email": "user@example.com", "sub": "subject", "groups": ["operators"]}
+    ssl_context = Mock()
     with (
         patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.decode", return_value={}) as decode_token,
-        patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+        patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client,
+        patch(
+            "ansible_base.authentication.authenticator_plugins.jwks.build_jwks_ssl_context",
+            return_value=ssl_context,
+        ),
         patch(
             "ansible_base.authentication.authenticator_plugins.oauth_bearer.get_or_create_authenticator_user",
             return_value=(user, Mock(), True),
@@ -261,10 +273,11 @@ def test_oauth_bearer_plugin_defaults_missing_optional_configuration_for_existin
     assert decode_token.call_args.kwargs["issuer"] == configuration["ISSUER_URL"]
     jwk_client.assert_called_once_with(
         configuration["JWKS_URI"],
-        cache_namespace=f"authenticator:{oauth_bearer_authenticator.pk}:{oauth_bearer_authenticator.modified.isoformat()}",
+        cache_namespace=(f"authenticator:{oauth_bearer_authenticator.pk}:{oauth_bearer_authenticator.modified.isoformat()}:{configuration['JWKS_URI']}"),
+        cache_family=f"authenticator:{oauth_bearer_authenticator.pk}:{oauth_bearer_authenticator.modified.isoformat()}",
         lifespan=3600,
         timeout=5,
-        ssl_context=None,
+        ssl_context=ssl_context,
     )
     update_claims.assert_called_once_with(user, oauth_bearer_authenticator, ["operators"], attrs=claims)
 
@@ -594,7 +607,7 @@ def test_oauth_bearer_plugin_uses_id_key_for_uid(oauth_bearer_authenticator):
     }
 
     with (
-        patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+        patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client,
         patch(
             "ansible_base.authentication.authenticator_plugins.oauth_bearer.decode",
             side_effect=[_routing_claims(plugin.database_instance.configuration), claims],
@@ -632,7 +645,7 @@ def test_oauth_bearer_plugin_uses_username_key(oauth_bearer_authenticator):
     }
 
     with (
-        patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+        patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client,
         patch(
             "ansible_base.authentication.authenticator_plugins.oauth_bearer.decode",
             side_effect=[_routing_claims(plugin.database_instance.configuration), claims],
@@ -690,7 +703,7 @@ def test_oauth_bearer_plugin_maps_azp_service_principal_through_user_claims(oaut
     }
 
     with (
-        patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+        patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client,
         patch(
             "ansible_base.authentication.authenticator_plugins.oauth_bearer.decode",
             side_effect=[_routing_claims(plugin.database_instance.configuration), claims],
@@ -737,7 +750,7 @@ def test_oauth_bearer_plugin_skips_jwks_for_tokens_owned_by_another_provider(oau
     plugin = AuthenticatorPlugin(database_instance=oauth_bearer_authenticator)
     token = jwt.encode(claims, "not-used", algorithm="HS256")
 
-    with patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client:
+    with patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client:
         assert plugin.authenticate(token=token) is None
 
     jwk_client.assert_not_called()
@@ -748,7 +761,7 @@ def test_oauth_bearer_plugin_skips_jwks_for_opaque_tokens(oauth_bearer_authentic
     """A non-JWT Bearer credential is left for an API plugin that supports it."""
     plugin = AuthenticatorPlugin(database_instance=oauth_bearer_authenticator)
 
-    with patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client:
+    with patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client:
         assert plugin.authenticate(token="opaque-token") is None
 
     jwk_client.assert_not_called()
@@ -758,7 +771,7 @@ def test_oauth_bearer_plugin_skips_jwks_for_opaque_tokens(oauth_bearer_authentic
 def test_oauth_bearer_plugin_propagates_unexpected_signing_key_lookup_failure(oauth_bearer_authenticator):
     plugin = AuthenticatorPlugin(database_instance=oauth_bearer_authenticator)
     with (
-        patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+        patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client,
         patch(
             "ansible_base.authentication.authenticator_plugins.oauth_bearer.decode",
             return_value=_routing_claims(oauth_bearer_authenticator.configuration),
@@ -773,7 +786,7 @@ def test_oauth_bearer_plugin_propagates_unexpected_signing_key_lookup_failure(oa
 def test_oauth_bearer_plugin_rejects_invalid_jwt_claims(oauth_bearer_authenticator):
     plugin = AuthenticatorPlugin(database_instance=oauth_bearer_authenticator)
     with (
-        patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+        patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client,
         patch(
             "ansible_base.authentication.authenticator_plugins.oauth_bearer.decode",
             side_effect=[_routing_claims(oauth_bearer_authenticator.configuration), jwt.InvalidIssuerError("invalid issuer")],
@@ -789,7 +802,7 @@ def test_oauth_bearer_plugin_classifies_expired_tokens(oauth_bearer_authenticato
     """Expired JWTs communicate a safe failure category to the Bearer dispatcher."""
     plugin = AuthenticatorPlugin(database_instance=oauth_bearer_authenticator)
     with (
-        patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+        patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client,
         patch(
             "ansible_base.authentication.authenticator_plugins.oauth_bearer.decode",
             side_effect=[_routing_claims(oauth_bearer_authenticator.configuration), jwt.ExpiredSignatureError("expired")],
@@ -807,7 +820,7 @@ def test_oauth_bearer_plugin_classifies_coordinated_jwks_fetch_timeout_as_provid
     """A peer JWKS fetch timeout is not evidence that the bearer token is invalid."""
     plugin = AuthenticatorPlugin(database_instance=oauth_bearer_authenticator)
     with (
-        patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+        patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client,
         patch(
             "ansible_base.authentication.authenticator_plugins.oauth_bearer.decode",
             return_value=_routing_claims(oauth_bearer_authenticator.configuration),
@@ -825,7 +838,7 @@ def test_oauth_bearer_plugin_classifies_unusable_jwks_provider_response(oauth_be
     """An unusable JWKS document is translated into a safe invalid-token failure."""
     plugin = AuthenticatorPlugin(database_instance=oauth_bearer_authenticator)
     with (
-        patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+        patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client,
         patch(
             "ansible_base.authentication.authenticator_plugins.oauth_bearer.decode",
             return_value=_routing_claims(oauth_bearer_authenticator.configuration),
@@ -844,7 +857,7 @@ def test_oauth_bearer_plugin_propagates_unexpected_identity_provisioning_errors(
     plugin = AuthenticatorPlugin(database_instance=oauth_bearer_authenticator)
     claims = {**_routing_claims(oauth_bearer_authenticator.configuration), "email": "user@example.com"}
     with (
-        patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+        patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client,
         patch(
             "ansible_base.authentication.authenticator_plugins.oauth_bearer.decode",
             side_effect=[_routing_claims(oauth_bearer_authenticator.configuration), claims],
@@ -866,7 +879,7 @@ def test_oauth_bearer_plugin_retries_once_after_invalid_signature(oauth_bearer_a
     refreshed_key = Mock(key="new-key")
     claims = {"sub": "subject", "groups": []}
     with (
-        patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+        patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client,
         patch(
             "ansible_base.authentication.authenticator_plugins.oauth_bearer.decode",
             side_effect=[_routing_claims(oauth_bearer_authenticator.configuration), jwt.InvalidSignatureError("old key"), claims],
@@ -892,7 +905,7 @@ def test_oauth_bearer_plugin_skips_retry_when_refreshed_key_is_unchanged(oauth_b
     signing_key = Mock(key="old-key", _jwk_data=key_data)
     refreshed_key = Mock(key="same-key", _jwk_data=key_data)
     with (
-        patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+        patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client,
         patch(
             "ansible_base.authentication.authenticator_plugins.oauth_bearer.decode",
             side_effect=[_routing_claims(oauth_bearer_authenticator.configuration), jwt.InvalidSignatureError("bad signature")],
@@ -1045,7 +1058,7 @@ def test_oauth_bearer_plugin_requires_expiration_claim(oauth_bearer_authenticato
         private_key,
         algorithm="RS256",
     )
-    with patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client:
+    with patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client:
         jwk_client.return_value.get_signing_key_from_jwt.return_value = Mock(key=private_key.public_key())
         with pytest.raises(BearerTokenValidationError, match="Invalid Bearer token"):
             plugin.authenticate(token=token)
@@ -1063,7 +1076,7 @@ def test_oauth_bearer_plugin_requires_expiration_claim(oauth_bearer_authenticato
 def test_oauth_bearer_plugin_rejects_unusable_identity(oauth_bearer_authenticator, claims, user):
     plugin = AuthenticatorPlugin(database_instance=oauth_bearer_authenticator)
     with (
-        patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+        patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client,
         patch(
             "ansible_base.authentication.authenticator_plugins.oauth_bearer.decode",
             side_effect=[_routing_claims(oauth_bearer_authenticator.configuration), claims],
@@ -1098,7 +1111,7 @@ def test_oauth_bearer_plugin_declines_malformed_tokens_without_logging_them(oaut
     caplog.set_level(logging.DEBUG, logger="ansible_base.authentication.authenticator_plugins.oauth_bearer")
     plugin = AuthenticatorPlugin(database_instance=oauth_bearer_authenticator)
 
-    with patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client:
+    with patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client:
         assert plugin.authenticate(token=token) is None
 
     jwk_client.assert_not_called()
@@ -1122,7 +1135,7 @@ def test_oauth_bearer_plugin_declines_tokens_that_do_not_match_routing_claims(oa
     token = jwt.encode(claims, "routing-only", algorithm="HS256")
     plugin = AuthenticatorPlugin(database_instance=oauth_bearer_authenticator)
 
-    with patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client:
+    with patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client:
         assert plugin.authenticate(token=token) is None
 
     jwk_client.assert_not_called()
@@ -1133,7 +1146,7 @@ def test_oauth_bearer_plugin_rejects_a_token_that_is_not_yet_valid(oauth_bearer_
     """A future nbf claim is a validation failure, not a dispatcher error."""
     plugin = AuthenticatorPlugin(database_instance=oauth_bearer_authenticator)
     with (
-        patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+        patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client,
         patch(
             "ansible_base.authentication.authenticator_plugins.oauth_bearer.decode",
             side_effect=[
@@ -1161,7 +1174,7 @@ def test_oauth_bearer_plugin_grants_no_authorization_without_a_scope_claim(oauth
     claims = {**_routing_claims(oauth_bearer_authenticator.configuration), "sub": "subject", "email": "user@example.com"}
 
     with (
-        patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+        patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client,
         patch(
             "ansible_base.authentication.authenticator_plugins.oauth_bearer.decode",
             side_effect=[_routing_claims(oauth_bearer_authenticator.configuration), claims],
@@ -1195,7 +1208,7 @@ def test_oauth_bearer_plugin_passes_identity_claim_values_through_unchanged(oaut
     claims = {**_routing_claims(oauth_bearer_authenticator.configuration), "sub": "subject", "email": identity}
 
     with (
-        patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+        patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client,
         patch(
             "ansible_base.authentication.authenticator_plugins.oauth_bearer.decode",
             side_effect=[_routing_claims(oauth_bearer_authenticator.configuration), claims],
@@ -1220,7 +1233,7 @@ def test_oauth_bearer_plugin_provisions_a_non_elevated_user(oauth_bearer_authent
     claims = {**_routing_claims(oauth_bearer_authenticator.configuration), "sub": "subject", "email": "new-external@example.com"}
 
     with (
-        patch("ansible_base.authentication.authenticator_plugins.oauth_bearer.CachedJWKClient") as jwk_client,
+        patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client,
         patch(
             "ansible_base.authentication.authenticator_plugins.oauth_bearer.decode",
             side_effect=[_routing_claims(oauth_bearer_authenticator.configuration), claims],
