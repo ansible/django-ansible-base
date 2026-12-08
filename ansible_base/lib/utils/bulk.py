@@ -9,6 +9,7 @@ from typing import Any, TypeVar
 from django.db import NotSupportedError, connections, router, transaction
 from django.db.models import Field, Model
 from django.db.models.constants import OnConflict
+from django.db.models.expressions import DatabaseDefault
 from django.db.models.sql import InsertQuery
 
 from ansible_base.lib.mssql.bulk import MSSQLSafeQuerySet
@@ -32,20 +33,29 @@ def _validate_insert(model: type[ModelT], objs: list[ModelT], identity_fields: S
         identity.append(field)
     if not identity:
         raise ValueError('Identity fields must be non-generated concrete fields other than the primary key.')
+    for field in identity:
+        if any(isinstance(getattr(obj, field.attname), DatabaseDefault) for obj in objs):
+            raise ValueError(f'Identity field {field.name!r} must be set on every object; its database default cannot be matched to returned rows.')
     return identity
 
 
-def _match_returned_rows(objs: list[ModelT], rows: Iterable[Sequence[Any]], identity: Sequence[Field]) -> Iterator[tuple[ModelT, Any]]:
-    """Match returned primary keys to input objects, consuming each key once."""
+def _match_returned_rows(objs: list[ModelT], rows: Iterable[Sequence[Any]], identity: Sequence[Field]) -> Iterator[tuple[ModelT, Any, Sequence[Any]]]:
+    """Match returned rows to input objects, consuming each row once.
+
+    Rows are (pk, *identity values, *database-computed values); yields (obj, pk, computed values).
+    """
     returned = defaultdict(deque)
+    n_identity = len(identity)
     for row in rows:
-        returned[tuple(field.get_prep_value(value) for field, value in zip(identity, row[1:]))].append(row[0])
+        key = tuple(field.get_prep_value(value) for field, value in zip(identity, row[1 : 1 + n_identity]))
+        returned[key].append((row[0], row[1 + n_identity :]))
     for obj in objs:
         # Django accepts serialized field values without changing the instance.
         # Compare prepared values so, e.g., an ISO timestamp matches RETURNING's datetime.
         key = tuple(field.get_prep_value(getattr(obj, field.attname)) for field in identity)
-        if pks := returned.get(key):
-            yield obj, pks.popleft()
+        if matches := returned.get(key):
+            pk, computed = matches.popleft()
+            yield obj, pk, computed
     if any(returned.values()):
         # Still inside the insert savepoint: roll back rather than report inserted rows as conflicts.
         raise ValueError('Returned rows could not be matched to input identities.')
@@ -85,7 +95,8 @@ def _insert_returning(model: type[ModelT], objs: list[ModelT], identity: Sequenc
     """Insert all batches atomically, then populate successful objects' state."""
     opts = model._meta
     fields = [f for f in opts.concrete_fields if not f.generated and f is not opts.pk]
-    returning_fields = [opts.pk, *identity]
+    computed_fields = [f for f in opts.db_returning_fields if f is not opts.pk and f not in identity]
+    returning_fields = [opts.pk, *identity, *computed_fields]
     size = max(connections[using].ops.bulk_batch_size(fields, objs), 1)
     if batch_size is not None:
         size = min(size, batch_size)
@@ -99,11 +110,13 @@ def _insert_returning(model: type[ModelT], objs: list[ModelT], identity: Sequenc
             inserted.extend(_match_returned_rows(batch, rows, identity))
 
     # Defer these mutations until every batch has succeeded.
-    for obj, pk in inserted:
+    for obj, pk, computed in inserted:
         obj.pk = pk
+        for field, value in zip(computed_fields, computed):
+            setattr(obj, field.attname, value)
         obj._state.adding = False
         obj._state.db = using
-    return [obj for obj, _ in inserted]
+    return [obj for obj, _, _ in inserted]
 
 
 def bulk_create_ignoring_conflicts(
