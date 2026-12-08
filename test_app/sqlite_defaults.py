@@ -23,7 +23,7 @@ EXISTING_LIST = ["item1", "dynaconf_merge"]
 
 DATABASES = {
     "default": {
-        "ENGINE": "django.db.backends.sqlite3",
+        "ENGINE": "ansible_base.backends.sqlite3",
         "NAME": "db.sqlite3",
     }
 }

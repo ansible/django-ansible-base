@@ -45,6 +45,13 @@ the singleton-conflict `[None]` conversion failure in `QuerySet._insert`. SQL Se
 uses DAB's existing safe bulk adapter. Other backends must support both conflict
 ignoring and bulk RETURNING or the call raises `NotSupportedError`.
 
-SQLite's `INSERT OR IGNORE` also skips NOT NULL and CHECK violations. PostgreSQL
-and the SQL Server adapter ignore unique conflicts and raise other integrity
-errors. Test failure recovery on the deployment database, not only SQLite.
+Only uniqueness conflicts are skipped. NOT NULL, CHECK, and other integrity
+errors raise on every supported backend.
+
+On SQLite, set `DATABASES[...]['ENGINE']` to `ansible_base.backends.sqlite3`.
+Django's own `django.db.backends.sqlite3` engine ignores conflicts with
+`INSERT OR IGNORE`, which also skips NOT NULL and CHECK violations, so invalid
+rows are reported as conflicts; the utility still works there but logs a warning
+once per database alias. The DAB engine compiles ignored conflicts to `INSERT ... ON CONFLICT DO NOTHING`
+instead, which matches PostgreSQL. This also applies to Django's
+`bulk_create(ignore_conflicts=True)` on that engine.
