@@ -1,7 +1,9 @@
+import logging
 from unittest import mock
 
 import pytest
-from django.db import IntegrityError, connection
+from django.db import IntegrityError, connection, models
+from django.test.utils import isolate_apps
 
 from ansible_base.lib.mssql.vendor import is_mssql
 from ansible_base.lib.utils import bulk
@@ -123,13 +125,9 @@ def test_invalid_identity_fields(fields):
         bulk_create_ignoring_conflicts(User, [User(username='invalid-identity')], identity_fields=fields)
 
 
-def test_postgres_check_failure_rolls_back_previous_batch():
-    if connection.vendor != 'postgresql':
-        pytest.skip('SQLite INSERT OR IGNORE also ignores CHECK violations')
-    # User PKs are generated, and a negative PositiveIntegerField value fails a CHECK.
-    from django.db import models
-    from django.test.utils import isolate_apps
-
+@pytest.fixture(scope="module")
+def checked_row_model(django_db_setup, django_db_blocker):
+    """A unique name plus a PositiveIntegerField, which adds a CHECK (count >= 0)."""
     with isolate_apps():
 
         class CheckedRow(models.Model):
@@ -139,24 +137,44 @@ def test_postgres_check_failure_rolls_back_previous_batch():
             class Meta:
                 app_label = 'bulk_test'
 
-        with connection.schema_editor() as editor:
+        with django_db_blocker.unblock(), connection.schema_editor() as editor:
             editor.create_model(CheckedRow)
         try:
-            objs = [CheckedRow(name='good', count=1), CheckedRow(name='bad', count=-1)]
-            with pytest.raises(IntegrityError):
-                bulk_create_ignoring_conflicts(CheckedRow, objs, identity_fields=['name'], batch_size=1)
-            assert not CheckedRow.objects.exists()
-            assert all(obj.pk is None and obj._state.adding for obj in objs)
+            yield CheckedRow
         finally:
-            with connection.schema_editor() as editor:
+            with django_db_blocker.unblock(), connection.schema_editor() as editor:
                 editor.delete_model(CheckedRow)
+
+
+@skip_on_mssql
+@pytest.mark.parametrize('bad_values', [{'name': 'bad', 'count': -1}, {'name': None, 'count': 1}], ids=['check', 'not_null'])
+def test_integrity_failure_raises_and_rolls_back_previous_batch(checked_row_model, bad_values):
+    """Only uniqueness conflicts are skipped; other integrity errors raise on PostgreSQL and SQLite."""
+    objs = [checked_row_model(name='good', count=1), checked_row_model(**bad_values)]
+    with pytest.raises(IntegrityError):
+        bulk_create_ignoring_conflicts(checked_row_model, objs, identity_fields=['name'], batch_size=1)
+    assert not checked_row_model.objects.exists()
+    assert all(obj.pk is None and obj._state.adding for obj in objs)
+
+
+def test_insert_or_ignore_backend_warns_once(caplog):
+    objs = [User(username='or-ignore-1'), User(username='or-ignore-2')]
+    with (
+        mock.patch.object(connection.ops, 'insert_statement', return_value='INSERT OR IGNORE INTO'),
+        mock.patch.object(bulk, '_warned_insert_or_ignore_aliases', set()),
+        mock.patch.object(bulk, '_insert_batch', return_value=[]),
+        caplog.at_level(logging.WARNING, logger=bulk.logger.name),
+    ):
+        insert(objs[:1])
+        insert(objs[1:])
+    warnings = [r for r in caplog.records if r.name == bulk.logger.name]
+    assert len(warnings) == 1
+    assert 'ansible_base.backends.sqlite3' in warnings[0].getMessage()
 
 
 @pytest.fixture(scope="module")
 def event_model(django_db_setup, django_db_blocker):
     """An event identity includes a foreign key, counter, and partition timestamp."""
-    from django.db import models
-    from django.test.utils import isolate_apps
 
     with isolate_apps():
 
