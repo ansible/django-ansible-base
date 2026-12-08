@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections import defaultdict, deque
 from collections.abc import Iterable, Iterator, Sequence
 from typing import Any, TypeVar
@@ -15,6 +16,28 @@ from django.db.models.sql import InsertQuery
 from ansible_base.lib.mssql.bulk import MSSQLSafeQuerySet
 
 ModelT = TypeVar('ModelT', bound=Model)
+
+logger = logging.getLogger(__name__)
+
+_warned_insert_or_ignore_aliases: set[str] = set()
+
+
+def _warn_if_insert_or_ignore(connection: Any) -> None:
+    """Warn once per alias when the backend ignores conflicts with INSERT OR IGNORE.
+
+    INSERT OR IGNORE, used by Django's own sqlite3 engine, also skips NOT NULL and CHECK
+    violations, so rows rejected as invalid are reported as conflicts. The
+    ansible_base.backends.sqlite3 engine skips only uniqueness conflicts, as PostgreSQL does.
+    """
+    if connection.alias in _warned_insert_or_ignore_aliases:
+        return
+    if 'OR IGNORE' in connection.ops.insert_statement(on_conflict=OnConflict.IGNORE):
+        _warned_insert_or_ignore_aliases.add(connection.alias)
+        logger.warning(
+            'Database %r ignores conflicts with INSERT OR IGNORE, which also skips NOT NULL and CHECK violations; '
+            'bulk_create_ignoring_conflicts will report those rows as conflicts. On SQLite, use the ansible_base.backends.sqlite3 engine.',
+            connection.alias,
+        )
 
 
 def _validate_insert(model: type[ModelT], objs: list[ModelT], identity_fields: Sequence[str]) -> list[Field]:
@@ -135,10 +158,11 @@ def bulk_create_ignoring_conflicts(
     Field names and foreign-key attnames are accepted. Repeated identities consume
     one returned row per object, including across backend-sized batches.
 
-    Supports PostgreSQL, SQLite with RETURNING, and SQL Server. SQLite's INSERT OR
-    IGNORE also skips NOT NULL and CHECK violations, as Django's bulk_create does.
-    Callers requiring PostgreSQL's stricter semantics must validate on PostgreSQL.
-    Multi-table inheritance and preassigned primary keys are not supported.
+    Supports PostgreSQL, SQL Server, and SQLite with RETURNING. Only uniqueness
+    conflicts are skipped; NOT NULL, CHECK, and other integrity errors raise. On SQLite
+    this requires the ansible_base.backends.sqlite3 engine: Django's own sqlite3 engine
+    uses INSERT OR IGNORE, which also skips those errors and reports the rows as
+    conflicts, and a warning is logged once per database alias. Multi-table inheritance and preassigned primary keys are not supported.
     All batches form one transaction; exceptions leave primary keys and Django state unchanged.
     An enclosing transaction's later rollback remains the caller's responsibility.
     """
@@ -152,6 +176,7 @@ def bulk_create_ignoring_conflicts(
     connection = connections[using]
     if connection.vendor != 'microsoft' and (not connection.features.supports_ignore_conflicts or not connection.features.can_return_rows_from_bulk_insert):
         raise NotSupportedError('This backend cannot return rows from inserts ignoring conflicts.')
+    _warn_if_insert_or_ignore(connection)
     for obj in objs:
         obj._prepare_related_fields_for_save(operation_name='bulk_create')
 
