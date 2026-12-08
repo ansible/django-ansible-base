@@ -1,7 +1,10 @@
 from unittest import mock
 
 import pytest
-from django.db import IntegrityError, connection
+from django.db import IntegrityError, connection, models
+from django.db.models.expressions import DatabaseDefault
+from django.db.models.functions import Now
+from django.test.utils import isolate_apps
 
 from ansible_base.lib.mssql.vendor import is_mssql
 from ansible_base.lib.utils import bulk
@@ -230,3 +233,55 @@ def test_unmatched_returned_identity_rolls_back_all_batches():
             insert(events, batch_size=1)
     assert not User.objects.filter(username__in=['first', 'second']).exists()
     assert all(e.pk is None and e._state.adding and e._state.db is None for e in events)
+
+
+@pytest.fixture(scope="module")
+def db_default_model(django_db_setup, django_db_blocker):
+    """A model with database-computed values: db_default fields and a stored GeneratedField."""
+    with isolate_apps():
+
+        class Computed(models.Model):
+            name = models.CharField(max_length=64)
+            counter = models.IntegerField(db_default=0)
+            created = models.DateTimeField(db_default=Now())
+            doubled = models.GeneratedField(expression=models.F('counter') * 2, output_field=models.IntegerField(), db_persist=True)
+
+            class Meta:
+                app_label = 'bulk_test'
+                constraints = [models.UniqueConstraint(fields=['name', 'counter'], name='bulk_test_computed_identity')]
+
+        with django_db_blocker.unblock(), connection.schema_editor() as editor:
+            editor.create_model(Computed)
+        try:
+            yield Computed
+        finally:
+            with django_db_blocker.unblock(), connection.schema_editor() as editor:
+                editor.delete_model(Computed)
+
+
+def test_unset_db_default_identity_rejected(db_default_model):
+    objs = [db_default_model(name='a', counter=1), db_default_model(name='b')]
+    with pytest.raises(ValueError, match="Identity field 'counter' must be set on every object"):
+        bulk_create_ignoring_conflicts(db_default_model, objs, identity_fields=['name', 'counter'])
+    assert not db_default_model.objects.exists()
+    assert all(obj.pk is None for obj in objs)
+
+
+@skip_on_mssql
+@pytest.mark.parametrize('batch_size', [1, 100])
+def test_returned_objects_hold_database_computed_values(db_default_model, batch_size):
+    db_default_model.objects.create(name='dup', counter=5)
+    objs = [db_default_model(name='a'), db_default_model(name='dup', counter=5), db_default_model(name='b', counter=3)]
+
+    created = bulk_create_ignoring_conflicts(db_default_model, objs, identity_fields=['name'], batch_size=batch_size)
+
+    assert created == [objs[0], objs[2]]
+    for obj in created:
+        assert not isinstance(obj.counter, DatabaseDefault)
+        assert not isinstance(obj.created, DatabaseDefault)
+        stored = db_default_model.objects.values_list('counter', 'created', 'doubled').get(pk=obj.pk)
+        assert (obj.counter, obj.created, obj.doubled) == stored
+    assert (objs[0].counter, objs[0].doubled) == (0, 0)
+    assert (objs[2].counter, objs[2].doubled) == (3, 6)
+    assert objs[1].pk is None
+    assert isinstance(objs[1].created, DatabaseDefault)
