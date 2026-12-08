@@ -3,11 +3,18 @@ from unittest import mock
 import pytest
 from django.db import IntegrityError, connection
 
+from ansible_base.lib.mssql.vendor import is_mssql
 from ansible_base.lib.utils import bulk
 from ansible_base.lib.utils.bulk import bulk_create_ignoring_conflicts
 from test_app.models import User
 
 pytestmark = pytest.mark.django_db
+
+# The generic _insert_batch path does not run on SQL Server: bulk_create_ignoring_conflicts
+# delegates to the MSSQLSafeQuerySet adapter there (see _insert_mssql and
+# test_mssql_adapter_receives_alias_and_batch_size). These two tests drive the generic
+# batching/rollback mechanics, which cannot be exercised on a live SQL Server connection.
+skip_on_mssql = pytest.mark.skipif(is_mssql(connection), reason='generic _insert_batch path is bypassed on SQL Server (delegates to MSSQLSafeQuerySet)')
 
 
 def insert(objs, **kwargs):
@@ -37,6 +44,7 @@ def test_all_conflict(count):
     assert insert([User(username='existing') for _ in range(count)]) == []
 
 
+@skip_on_mssql
 def test_later_batch_failure_rolls_back_without_mutating_objects():
     objs = [User(username='first'), User(username='second')]
     original = bulk._insert_batch
@@ -55,6 +63,7 @@ def test_later_batch_failure_rolls_back_without_mutating_objects():
     assert all(obj.pk is None and obj._state.adding and obj._state.db is None for obj in objs)
 
 
+@skip_on_mssql
 def test_write_routing_and_backend_batch_limit():
     objs = [User(username=f'routed-{i}') for i in range(3)]
     with mock.patch('ansible_base.lib.utils.bulk.router.db_for_write', return_value='default') as route:
@@ -205,6 +214,7 @@ def test_serialized_event_identities(event_model, batch_size, include_uuid):
     assert events[1].uuid == str(event_uuid)
 
 
+@skip_on_mssql
 def test_unmatched_returned_identity_rolls_back_all_batches():
     events = [User(username='first'), User(username='second')]
     original = bulk._insert_batch

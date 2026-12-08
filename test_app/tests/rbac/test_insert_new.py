@@ -157,6 +157,7 @@ def test_mixed_batches(rando, inv_rd, inv_object_role):
 
 
 @pytest.mark.django_db
+@skipIf(connection.vendor == 'microsoft', 'pinned postgres behavior; on MS SQL Server _insert_new dispatches to the mssql-safe bulk path')
 def test_concurrent_row_in_id_gap_is_not_reported(rando, other_user, inv_rd, inv_object_role):
     """A row committed by someone else between our inserts is never mistaken for ours."""
     third = User.objects.create(username='third-user')
