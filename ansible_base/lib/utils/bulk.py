@@ -64,15 +64,33 @@ def _insert_mssql(model: type[ModelT], objs: list[ModelT], *, using: str, batch_
         raise
 
 
+def _sqlite_on_conflict_do_nothing(sql: str, connection: Any, returning_fields: list[Field]) -> str:
+    """Add ON CONFLICT DO NOTHING to a plain SQLite INSERT ... RETURNING statement.
+
+    Django compiles ignore_conflicts to INSERT OR IGNORE on SQLite, which also skips
+    NOT NULL and CHECK violations, so invalid rows would be reported as conflicts.
+    ON CONFLICT DO NOTHING (SQLite 3.35+, as RETURNING already requires) skips only
+    uniqueness conflicts and raises other integrity errors, matching PostgreSQL.
+    """
+    returning_sql, _ = connection.ops.return_insert_columns(returning_fields)
+    if not sql.startswith('INSERT INTO ') or not sql.endswith(f' {returning_sql}'):
+        raise NotSupportedError('Unexpected SQLite INSERT statement; cannot add ON CONFLICT DO NOTHING.')
+    return f'{sql[: -len(returning_sql)]}ON CONFLICT DO NOTHING {returning_sql}'
+
+
 def _insert_batch(model: type[ModelT], objs: list[ModelT], fields: list[Field], returning_fields: list[Field], using: str) -> list[Sequence[Any]]:
     """Use Django's insert compiler, fetching zero or more rows before conversion."""
-    query = InsertQuery(model, on_conflict=OnConflict.IGNORE)
+    connection = connections[using]
+    sqlite = connection.vendor == 'sqlite'
+    query = InsertQuery(model, on_conflict=None if sqlite else OnConflict.IGNORE)
     query.insert_values(fields, objs, raw=False)
     compiler = query.get_compiler(using=using)
     compiler.returning_fields = returning_fields
     rows = []
-    with connections[using].cursor() as cursor:
+    with connection.cursor() as cursor:
         for sql, params in compiler.as_sql():
+            if sqlite:
+                sql = _sqlite_on_conflict_do_nothing(sql, connection, returning_fields)
             cursor.execute(sql, params)
             # Django's execute_sql() wraps fetchone() in [None] for a singleton
             # conflict, which crashes its converters for datetime/UUID identities.
@@ -122,10 +140,9 @@ def bulk_create_ignoring_conflicts(
     Field names and foreign-key attnames are accepted. Repeated identities consume
     one returned row per object, including across backend-sized batches.
 
-    Supports PostgreSQL, SQLite with RETURNING, and SQL Server. SQLite's INSERT OR
-    IGNORE also skips NOT NULL and CHECK violations, as Django's bulk_create does.
-    Callers requiring PostgreSQL's stricter semantics must validate on PostgreSQL.
-    Multi-table inheritance and preassigned primary keys are not supported.
+    Supports PostgreSQL, SQLite with RETURNING, and SQL Server. Only uniqueness
+    conflicts are skipped; other integrity errors, such as NOT NULL and CHECK
+    violations, raise on every backend. Multi-table inheritance and preassigned primary keys are not supported.
     All batches form one transaction; exceptions leave primary keys and Django state unchanged.
     An enclosing transaction's later rollback remains the caller's responsibility.
     """
