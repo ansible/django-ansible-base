@@ -98,6 +98,27 @@ def test_authenticator_save_notifies_plugin_after_a_configuration_change(oauth_b
 
 
 @pytest.mark.django_db
+def test_authenticator_save_notifies_plugin_when_namespace_moves_without_configuration_change(oauth_bearer_authenticator):
+    """Non-configuration saves, such as enable/disable, also move the cache namespace."""
+    previous_modified = oauth_bearer_authenticator.modified
+    plugin = mock.Mock(configuration_encrypted_fields=[])
+    oauth_bearer_authenticator.enabled = not oauth_bearer_authenticator.enabled
+
+    with (
+        patch("ansible_base.authentication.models.authenticator.get_authenticator_plugin", return_value=plugin),
+        transaction.atomic(),
+        TestCase.captureOnCommitCallbacks(execute=True),
+    ):
+        oauth_bearer_authenticator.save()
+
+    plugin.authenticator_updated.assert_called_once_with(
+        authenticator_id=oauth_bearer_authenticator.pk,
+        previous_modified=previous_modified,
+    )
+    plugin.configuration_updated.assert_not_called()
+
+
+@pytest.mark.django_db
 def test_authenticator_save_does_not_notify_for_unchanged_encrypted_configuration(ldap_authenticator):
     """Encryption must not make an unchanged configuration appear modified."""
     plugin = mock.Mock(configuration_encrypted_fields=["BIND_PASSWORD"])

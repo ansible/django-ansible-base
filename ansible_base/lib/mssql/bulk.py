@@ -3,8 +3,10 @@
 SQL Server (via mssql-django) lacks native ``ignore_conflicts`` support for
 ``bulk_create``, and multi-row inserts cannot always return generated primary
 keys. This module provides ``MSSQLSafeQuerySet``, a QuerySet whose
-``bulk_create``/``bulk_update`` fall back to batch-then-per-row inserts and
-batch clamping on SQL Server while delegating to stock Django everywhere else.
+``bulk_create``/``bulk_update`` fall back to batch-then-bisection inserts (and
+per-row inserts when generated primary keys must be returned without bulk row
+returns) and batch clamping on SQL Server while delegating to stock Django
+everywhere else.
 
 Attach ``MSSQLSafeManager`` (built from this QuerySet) as ``objects`` on the
 shared abstract model bases so application code keeps writing plain ORM calls;
@@ -33,6 +35,12 @@ _SAVEPOINT_FALLBACK_BATCH = 50
 # skips unique conflicts, and the two vendors must agree.
 _UNIQUE_KEY_ERROR_NUMBERS = frozenset((2627, 2601))
 _NATIVE_ERROR_NUMBER_RE = re.compile(r"\((\d+)\)")
+# SQL Server quotes identifiers in message text ('name' or "name"); a number
+# inside those quotes is part of a constraint/table/column name — e.g. a check
+# constraint named [C(2627)] in a 547 message — not the native error number,
+# so the number scan skips quoted segments (the message-shape patterns below
+# are unaffected: their skeletons live outside any quotes).
+_QUOTED_SEGMENT_RE = re.compile(r"'[^']*'|\"[^\"]*\"")
 
 # The mssql_python pip driver (the stack components install when the runtime
 # image carries no system MS ODBC driver) exposes no structured error
@@ -51,22 +59,37 @@ _UNIQUE_KEY_MESSAGE_RES = (
 )
 
 
-def _is_unique_key_violation(exc: BaseException) -> bool:
+def _text_has_unique_key_error_number(text: str) -> bool:
+    """True when the native duplicate-key error number appears in unquoted text.
+
+    _QUOTED_SEGMENT_RE.split drops the quoted spans, leaving the unquoted
+    segments — the native number "(2627)"/"(2601)" and the unquoted
+    duplicate-key value "(2627)" both live there; the latter only ever
+    appears in actual duplicate-key messages.
+    """
+    for segment in _QUOTED_SEGMENT_RE.split(text):
+        for match in _NATIVE_ERROR_NUMBER_RE.finditer(segment):
+            if int(match.group(1)) in _UNIQUE_KEY_ERROR_NUMBERS:
+                return True
+    return False
+
+
+def is_unique_key_violation(exc: BaseException) -> bool:
     """True when a SQL Server IntegrityError is a duplicate-key failure.
 
-    Two detection mechanisms, tried in order against the exception and its
-    cause chain: the native error number inside message text ("(2627)" /
-    "(2601)", the pyodbc path) and the English message shapes the
-    mssql_python driver emits (AAP-103941).
+    Public name for components that need to classify IntegrityErrors raised
+    outside this module's bulk paths — e.g. AWX's callback receiver treating
+    a duplicate job event as already-stored. Two detection mechanisms, tried
+    in order against the exception and its cause chain: the native error
+    number inside message text ("(2627)" / "(2601)", the pyodbc path) and
+    the English message shapes the mssql_python driver emits (AAP-103941).
     """
     error: BaseException | None = exc
     while error is not None:
         for arg in getattr(error, "args", ()) or ():
-            text = str(arg)
-            for match in _NATIVE_ERROR_NUMBER_RE.finditer(text):
-                if int(match.group(1)) in _UNIQUE_KEY_ERROR_NUMBERS:
-                    return True
-            if any(pattern.search(text) for pattern in _UNIQUE_KEY_MESSAGE_RES):
+            if _text_has_unique_key_error_number(str(arg)):
+                return True
+            if any(pattern.search(str(arg)) for pattern in _UNIQUE_KEY_MESSAGE_RES):
                 return True
         error = error.__cause__
     return False
@@ -115,8 +138,8 @@ class MSSQLSafeQuerySet(models.QuerySet):
             )
         if ignore_conflicts and not connection.features.supports_ignore_conflicts:
             # All-or-nothing, like a native ON CONFLICT DO NOTHING statement:
-            # without the outer atomic, the per-row fallback below would commit
-            # each row separately, leaving rows before a later error committed.
+            # without the outer atomic, the fallback below would commit each
+            # attempt separately, leaving rows before a later error committed.
             with transaction.atomic(using=self.db):
                 return self._bulk_create_ignoring_conflicts(objs, batch_size)
         if not ignore_conflicts and not connection.features.can_return_rows_from_bulk_insert:
@@ -161,7 +184,7 @@ class MSSQLSafeQuerySet(models.QuerySet):
         return super().bulk_update(objs, fields, batch_size=batch_size)
 
     def _bulk_create_ignoring_conflicts(self, objs, batch_size):
-        """Insert ignoring conflicts without native support: try the batch, retry rows that conflict.
+        """Insert ignoring conflicts without native support: try the batch, then bisect it.
 
         Each attempt runs inside ``transaction.atomic`` so a failure rolls back
         to its savepoint with Django's own rollback bookkeeping — a caller's
@@ -169,6 +192,12 @@ class MSSQLSafeQuerySet(models.QuerySet):
         original exception reaches the caller unchanged. Only duplicate-key
         IntegrityErrors (SQL Server 2627/2601) are ignored, matching what
         PostgreSQL's ``ON CONFLICT DO NOTHING`` skips.
+
+        With bulk row returns (the backend default) a conflicted batch is
+        retried by bisection — see ``_bulk_create_bisecting_conflicts``. The
+        ``OPTIONS['return_rows_bulk_insert'] = False`` opt-out keeps the
+        per-row path below, because a multi-row statement there cannot
+        populate the primary keys the fallback promises to return.
         """
         connection = connections[self.db]
         created = []
@@ -177,18 +206,61 @@ class MSSQLSafeQuerySet(models.QuerySet):
                 with transaction.atomic(using=self.db):
                     return super().bulk_create(objs, batch_size=batch_size, ignore_conflicts=False)
             except IntegrityError as exc:
-                if not _is_unique_key_violation(exc):
+                if not is_unique_key_violation(exc):
                     raise
                 logger.warning("bulk_create batch conflicted for %s: %s", self.model.__name__, exc)
+                return self._bulk_create_bisecting_conflicts(objs, batch_size)
         for obj in objs:
             try:
                 with transaction.atomic(using=self.db):
                     created.append(self._bulk_insert_one(obj))
             except IntegrityError as exc:
-                if not _is_unique_key_violation(exc):
+                if not is_unique_key_violation(exc):
                     raise
                 logger.warning("bulk_create row conflicted for %s: %s", self.model.__name__, exc)
         return created
+
+    def _bulk_create_attempt_ignoring_conflicts(self, objs, batch_size):
+        """Attempt one bisection fragment as a multi-row insert (a single row via ``_bulk_insert_one``).
+
+        On a duplicate-key failure the fragment is bisected again; only a
+        singleton that conflicts on its own is the conflicting row and is
+        skipped.
+        """
+        if not objs:
+            return []
+        if len(objs) == 1:
+            try:
+                with transaction.atomic(using=self.db):
+                    return [self._bulk_insert_one(objs[0])]
+            except IntegrityError as exc:
+                if not is_unique_key_violation(exc):
+                    raise
+                logger.warning("bulk_create skipped conflicting row for %s: %s", self.model.__name__, exc)
+                return []
+        try:
+            with transaction.atomic(using=self.db):
+                return super().bulk_create(objs, batch_size=batch_size, ignore_conflicts=False)
+        except IntegrityError as exc:
+            if not is_unique_key_violation(exc):
+                raise
+            logger.info("bulk_create bisecting conflicted batch of %d %s rows", len(objs), self.model.__name__)
+            return self._bulk_create_bisecting_conflicts(objs, batch_size)
+
+    def _bulk_create_bisecting_conflicts(self, objs, batch_size):
+        """Split a batch that failed on a duplicate key and retry each half (AAP-102750).
+
+        Each half is attempted as its own multi-row statement, recursively:
+        a batch of N rows with K conflicting rows costs O(K log N) multi-row
+        INSERT statements instead of degrading to N single-row inserts.
+        Duplicate-key IntegrityErrors are the only ones ignored — anything
+        else propagates, and the caller's outer atomic rolls the whole call
+        back (all-or-nothing, like the native statement).
+        """
+        if len(objs) <= 1:
+            return self._bulk_create_attempt_ignoring_conflicts(objs, batch_size)
+        mid = len(objs) // 2
+        return self._bulk_create_attempt_ignoring_conflicts(objs[:mid], batch_size) + self._bulk_create_attempt_ignoring_conflicts(objs[mid:], batch_size)
 
     def _bulk_create_with_savepoints(self, objs):
         """Insert one row at a time in batched savepoints when generated IDs are needed.

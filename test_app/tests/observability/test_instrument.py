@@ -4,7 +4,8 @@ from unittest.mock import MagicMock, patch
 
 from opentelemetry import trace
 from opentelemetry._logs import get_logger_provider
-from opentelemetry.sdk._logs import LoggingHandler
+from opentelemetry.instrumentation.logging.handler import LoggingHandler
+from opentelemetry.sdk.resources import Resource
 
 from ansible_base.observability import instrument
 from ansible_base.observability.instrument import _attach_handler_to_non_propagating_loggers, _instrument_grpc_server, _instrument_psycopg
@@ -50,6 +51,39 @@ def test_opentelemetry_logger_excluded_from_handler_attachment():
 
     handler_types_after = {type(h) for h in otel_logger.handlers}
     assert handler_types_before == handler_types_after, "LoggingHandler must not be attached to opentelemetry.* loggers"
+
+
+def test_setup_logging_adds_single_handler_with_code_attributes(monkeypatch):
+    root_logger = logging.getLogger()
+    original_handlers = list(root_logger.handlers)
+    monkeypatch.setattr(instrument, 'set_logger_provider', MagicMock())
+    monkeypatch.setattr(instrument, 'LoggerProvider', MagicMock())
+    monkeypatch.setattr(instrument, 'BatchLogRecordProcessor', MagicMock())
+
+    try:
+        instrument._setup_logging(Resource(attributes={}), instrument_non_propagating=False, log_exporter=MagicMock())
+        new_handlers = [handler for handler in root_logger.handlers if handler not in original_handlers]
+        otel_handlers = [handler for handler in new_handlers if isinstance(handler, LoggingHandler)]
+        assert len(otel_handlers) == 1
+        assert otel_handlers[0]._log_code_attributes is True
+    finally:
+        for handler in list(root_logger.handlers):
+            if handler not in original_handlers:
+                root_logger.removeHandler(handler)
+
+
+def test_setup_observability_disables_logging_auto_instrumentation(monkeypatch):
+    monkeypatch.setattr(instrument, '_setup_tracing', MagicMock(return_value=Resource(attributes={})))
+    monkeypatch.setattr(instrument, '_setup_logging', MagicMock())
+    monkeypatch.setattr(instrument, 'DjangoInstrumentor', MagicMock())
+    monkeypatch.setattr(instrument, '_instrument_psycopg', MagicMock())
+    monkeypatch.setattr(instrument, 'RequestsInstrumentor', MagicMock())
+    monkeypatch.setattr(instrument, '_instrument_grpc_server', MagicMock())
+    monkeypatch.setattr(instrument, 'LoggingInstrumentor', MagicMock())
+
+    instrument.setup_observability()
+
+    instrument.LoggingInstrumentor.return_value.instrument.assert_called_once_with(enable_log_auto_instrumentation=False)
 
 
 def test_instrument_psycopg_uses_psycopg2():
