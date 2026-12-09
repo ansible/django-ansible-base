@@ -1,9 +1,14 @@
+from unittest import mock
+
 import pytest
+from django.core.exceptions import ObjectDoesNotExist
 
 from ansible_base.authentication.models.authenticator_map import AuthenticatorMap
-from ansible_base.authentication.utils.authenticator_map import check_expansion_syntax, expand_syntax, has_expansion
+from ansible_base.authentication.utils.authenticator_map import check_expansion_syntax, check_role_type, expand_syntax, has_expansion
 
-# check_role_type is tested only though the serializer
+# check_role_type is tested mostly through the serializer; the direct tests at the
+# bottom cover paths the serializer cannot reach (RBAC not installed, unresolvable
+# content_type on the RoleDefinition).
 
 
 @pytest.mark.parametrize(
@@ -241,3 +246,29 @@ def test_expand_syntax(azuread_authenticator, role, organization, team, expected
         authenticator=azuread_authenticator,
     )
     assert set({frozenset(d.items()) for d in expand_syntax(attrs, map)}) == set({frozenset(d.items()) for d in expected_results})
+
+
+def test_check_role_type_without_rbac_installed():
+    """When RBAC is not installed check_role_type reports the role error without a lookup."""
+    with mock.patch('ansible_base.authentication.utils.authenticator_map._is_rbac_installed', return_value=False):
+        errors = check_role_type('organization', 'Organization Admin', 'some-org', None)
+    assert errors == {'role': "You specified a role without RBAC installed "}
+
+
+def test_check_role_type_unresolvable_content_type():
+    """A RoleDefinition whose content_type cannot be resolved is reported as a missing role.
+
+    The dangling content_type foreign key cannot be created for real (the database
+    level constraint rejects it), so the lookup result is mocked instead.
+    """
+    from ansible_base.rbac.models import RoleDefinition
+
+    class GhostRoleDefinition:
+        @property
+        def content_type(self):
+            raise ObjectDoesNotExist('content type cannot be resolved')
+
+    with mock.patch.object(RoleDefinition.objects, 'get', return_value=GhostRoleDefinition()):
+        errors = check_role_type('organization', 'Ghost Role', 'some-org', None)
+
+    assert errors == {'role': "RoleDefinition Ghost Role doesn't exist"}

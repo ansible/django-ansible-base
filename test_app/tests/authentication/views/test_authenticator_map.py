@@ -176,6 +176,13 @@ def positive_integer_skip():
             "Ensure this value is greater than or equal to 0.",
             id="map_type=is_superuser, invalid order param",
         ),
+        pytest.param(
+            'organization',
+            {'name': 'Rule 1', 'map_type': 'organization', 'triggers': {'always': {}}, 'order': 1, 'organization': 'foobar-org', 'role': 'No Such Role'},
+            'role',
+            "RoleDefinition No Such Role doesn't exist",
+            id="map_type=organization, role does not exist",
+        ),
     ],
 )
 def test_authenticator_map_validate(admin_api_client, local_authenticator, shut_up_logging, map_type, params, error_field, error_message):
