@@ -337,7 +337,11 @@ def get_or_create_resource(objects: dict, content_type: str, data: dict) -> Tupl
     # The resource was missing so we need to create its stub
     if content_type == 'team':
         # For a team we first have to make sure the org is there
-        org_id = data['org']
+        org_id = data.get('org')
+        if org_id is None:
+            # Claims for a team whose organization could not be resolved (e.g. missing Resource entry) carry no org reference
+            logger.warning(f"Team {object_ansible_id} has no organization reference in claims, skipping")
+            return None, None
         organization_data = objects["organization"][org_id]
 
         # Now that we have the org we can build a team
