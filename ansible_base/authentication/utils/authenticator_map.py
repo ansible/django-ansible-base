@@ -233,9 +233,17 @@ def _role_map_type_errors(
     return errors
 
 
-def _get_role_definition(role: Optional[str], cache: Optional[Dict[Optional[str], Any]] = None) -> Optional['RoleDefinition']:
+def _role_missing_error(role: Optional[str]) -> TranslatedString:
+    """Error message for a role that cannot be resolved to a RoleDefinition."""
+    return _("RoleDefinition {role} doesn't exist").format(role=role)
+
+
+def _get_role_definition(
+    role: Optional[str],
+    role_definition_cache: Optional[Dict[Optional[str], Optional['RoleDefinition']]] = None,
+) -> Optional['RoleDefinition']:
     """
-    Look up a RoleDefinition by name, memoizing the result in the optional cache dict.
+    Look up a RoleDefinition by name, memoizing the result in the optional role_definition_cache dict.
 
     Authenticator maps of type team/organization/role all validate their role on
     every login (see create_claims). A deployment typically reuses the same role
@@ -244,18 +252,18 @@ def _get_role_definition(role: Optional[str], cache: Optional[Dict[Optional[str]
     """
     from ansible_base.rbac.models import RoleDefinition
 
-    if cache is None:
+    if role_definition_cache is None:
         try:
             return RoleDefinition.objects.get(name=role)
         except ObjectDoesNotExist:
             return None
 
-    if role not in cache:
+    if role not in role_definition_cache:
         try:
-            cache[role] = RoleDefinition.objects.get(name=role)
+            role_definition_cache[role] = RoleDefinition.objects.get(name=role)
         except ObjectDoesNotExist:
-            cache[role] = None
-    return cache[role]
+            role_definition_cache[role] = None
+    return role_definition_cache[role]
 
 
 def check_role_type(
@@ -263,7 +271,8 @@ def check_role_type(
     role: Optional[str],
     org: Optional[str],
     team: Optional[str],
-    role_definition_cache: Optional[Dict[Optional[str], Any]] = None,
+    *,
+    role_definition_cache: Optional[Dict[Optional[str], Optional['RoleDefinition']]] = None,
 ) -> dict[str, TranslatedString]:
     errors = {}
 
@@ -271,10 +280,10 @@ def check_role_type(
         errors['role'] = _("You specified a role without RBAC installed ")
         return errors  # type: ignore[return-value]
 
-    rbac_role = _get_role_definition(role, cache=role_definition_cache)
+    rbac_role = _get_role_definition(role, role_definition_cache=role_definition_cache)
 
     if rbac_role is None:
-        errors['role'] = _("RoleDefinition {role} doesn't exist").format(role=role)
+        errors['role'] = _role_missing_error(role)
         return errors  # type: ignore[return-value]
 
     try:
@@ -293,6 +302,6 @@ def check_role_type(
         errors.update(_object_scoped_role_errors(map_type, is_org_role, is_team_role))
 
     except ObjectDoesNotExist:
-        errors['role'] = _("RoleDefinition {role} doesn't exist").format(role=role)
+        errors['role'] = _role_missing_error(role)
 
     return errors  # type: ignore[return-value]
