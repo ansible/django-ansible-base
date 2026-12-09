@@ -1,6 +1,6 @@
 import logging
 import re
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist
@@ -13,6 +13,9 @@ from ansible_base.lib.utils.string import is_empty
 from ansible_base.lib.utils.typing import TranslatedString
 
 logger = logging.getLogger('ansible_base.authentication.utils.authenticator_map')
+
+if TYPE_CHECKING:
+    from ansible_base.rbac.models import RoleDefinition
 
 _EXPANSION_FIELDS = ['organization', 'role', 'team']
 _EXPANSION_RE = re.compile(r'{%\s*for_attr_value\(([^(%})]+)\)\s*%}')
@@ -230,17 +233,51 @@ def _role_map_type_errors(
     return errors
 
 
-def check_role_type(map_type: Optional[str], role: Optional[str], org: Optional[str], team: Optional[str]) -> dict[str, TranslatedString]:
+def _get_role_definition(role: Optional[str], cache: Optional[Dict[Optional[str], Any]] = None) -> Optional['RoleDefinition']:
+    """
+    Look up a RoleDefinition by name, memoizing the result in the optional cache dict.
+
+    Authenticator maps of type team/organization/role all validate their role on
+    every login (see create_claims). A deployment typically reuses the same role
+    name on most maps, so without a cache that is one RoleDefinition query per
+    map per login (AAP-102003). Returns None when the role does not exist.
+    """
+    from ansible_base.rbac.models import RoleDefinition
+
+    if cache is None:
+        try:
+            return RoleDefinition.objects.get(name=role)
+        except ObjectDoesNotExist:
+            return None
+
+    if role not in cache:
+        try:
+            cache[role] = RoleDefinition.objects.get(name=role)
+        except ObjectDoesNotExist:
+            cache[role] = None
+    return cache[role]
+
+
+def check_role_type(
+    map_type: Optional[str],
+    role: Optional[str],
+    org: Optional[str],
+    team: Optional[str],
+    role_definition_cache: Optional[Dict[Optional[str], Any]] = None,
+) -> dict[str, TranslatedString]:
     errors = {}
 
     if not _is_rbac_installed():
         errors['role'] = _("You specified a role without RBAC installed ")
         return errors  # type: ignore[return-value]
 
-    from ansible_base.rbac.models import RoleDefinition
+    rbac_role = _get_role_definition(role, cache=role_definition_cache)
+
+    if rbac_role is None:
+        errors['role'] = _("RoleDefinition {role} doesn't exist").format(role=role)
+        return errors  # type: ignore[return-value]
 
     try:
-        rbac_role = RoleDefinition.objects.get(name=role)
         is_system_role = rbac_role.content_type is None
 
         if is_system_role and map_type == 'role':

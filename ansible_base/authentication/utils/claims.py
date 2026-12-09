@@ -94,6 +94,10 @@ def create_claims(authenticator: Authenticator, username: str, attrs: dict, grou
     maps = list(AuthenticatorMap.objects.filter(authenticator=authenticator.pk).order_by("order"))
     logger.debug(f"Processing {len(maps)} map(s) for Authenticator ID [{authenticator.pk}] ID [{tracking_id}]")
 
+    # Role lookups are shared across maps of the same login, cache them to
+    # avoid one RoleDefinition query per map (AAP-102003)
+    role_definition_cache = {}
+
     for auth_map in maps:
         mpk = auth_map.pk
         has_permission = None
@@ -160,7 +164,15 @@ def create_claims(authenticator: Authenticator, username: str, attrs: dict, grou
                 expanded_team = expanded_values.get('team', None)
                 expanded_role = expanded_values.get('role', None)
 
-                if (role_errors := check_role_type(map_type=auth_map.map_type, role=expanded_role, team=expanded_team, org=expanded_organization)) != {}:
+                if (
+                    role_errors := check_role_type(
+                        map_type=auth_map.map_type,
+                        role=expanded_role,
+                        team=expanded_team,
+                        org=expanded_organization,
+                        role_definition_cache=role_definition_cache,
+                    )
+                ) != {}:
                     logger.info(
                         f"[{tracking_id}] Map type {auth_map.map_type} of rule {auth_map.name} had an invalid role type and will be skipped {role_errors}"
                     )

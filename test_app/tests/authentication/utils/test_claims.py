@@ -2981,3 +2981,25 @@ class TestCreateClaimsQueryCount:
 
         with django_assert_num_queries(1):
             claims.create_claims(local_authenticator, 'testuser', {'email': 'test@example.com'}, [])
+
+    @pytest.mark.parametrize('num_maps', [10, 50])
+    def test_many_org_maps_query_count(self, num_maps, local_authenticator, django_assert_num_queries):
+        """create_claims must not issue N+1 queries for N organization maps (AAP-102003).
+
+        Mirrors the gateway scale scenario: 90% never-triggered maps, 10% always,
+        all referencing the same role name. The shared RoleDefinition lookup must
+        be cached across maps instead of queried once per map.
+        """
+        for i in range(num_maps):
+            AuthenticatorMap.objects.create(
+                name=f'org-map-{i}',
+                authenticator=local_authenticator,
+                map_type='organization',
+                role=ORG_ADMIN_ROLE_NAME,
+                organization=f'Basic Org {i}',
+                triggers={'never': {}} if i < round(num_maps * 0.9) else {'always': {}},
+                order=i,
+            )
+
+        with django_assert_num_queries(2):  # maps + one cached RoleDefinition lookup
+            claims.create_claims(local_authenticator, 'testuser', {}, [])
