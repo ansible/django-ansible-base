@@ -22,15 +22,19 @@ compare by Python object identity to find which inputs were skipped. An object i
 a conflict when it violates **any** unique constraint, not only `identity_fields`,
 so pick `identity_fields` that match the constraint you expect to collide on.
 
-`identity_fields` must unambiguously identify each row and keep their values
-through the insert (include every component, e.g. partition keys). If they don't —
-so an inserted row can't be matched back to an input object — the call raises and
-rolls back instead of returning a wrong result.
+`identity_fields` is a list of field names that together uniquely identify a row.
+List all of them — every column of the unique constraint, including any partition
+key — and don't change their values before the insert. If they don't uniquely
+identify each row, an inserted row can't be matched back to its input object, and
+the call raises and rolls back rather than returning a wrong result.
 
-All batches run in one transaction with a savepoint, so a failed batch rolls back
-earlier ones. Writes go through the router unless `using` is given; `batch_size` is
-optional. As with Django's `bulk_create`, `save()` and signals do not fire, and
-preassigned primary keys and multi-table inheritance are unsupported.
+Like Django's own `bulk_create`, the batches run inside a single
+`transaction.atomic()`, so a multi-batch insert can't half-apply. It keeps the
+savepoint (Django's `bulk_create` passes `savepoint=False`), so when called inside
+a caller's own transaction a failed insert rolls back just itself and the caller
+can continue. It writes through the router unless `using` is given, and takes an
+optional `batch_size`. Also as with `bulk_create`, `save()` and signals do not
+fire, and preassigned primary keys and multi-table inheritance are unsupported.
 
 Only uniqueness conflicts are skipped; NOT NULL, CHECK, and other integrity errors
 raise. PostgreSQL and SQLite use `InsertQuery` with RETURNING; SQL Server routes
