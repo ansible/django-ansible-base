@@ -20,20 +20,27 @@ ModelT = TypeVar('ModelT', bound=Model)
 
 logger = logging.getLogger(__name__)
 
-_warned_insert_or_ignore_aliases: set[str] = set()
 
+def _check_backend(connection: Any) -> None:
+    """Validate the backend supports ignoring-insert RETURNING, and warn on OR IGNORE engines.
 
-def _warn_if_insert_or_ignore(connection: Any) -> None:
-    """Warn once per alias when the backend ignores conflicts with INSERT OR IGNORE.
+    SQL Server uses the DAB adapter; every other backend must support both conflict ignoring
+    and bulk RETURNING, or the operation cannot run.
 
-    INSERT OR IGNORE, used by Django's own sqlite3 engine, also skips NOT NULL and CHECK
-    violations, so rows rejected as invalid are reported as conflicts. The
-    ansible_base.backends.sqlite3 engine skips only uniqueness conflicts, as PostgreSQL does.
+    Separately, Django's own sqlite3 engine compiles ignoring to INSERT OR IGNORE, which also
+    skips NOT NULL and CHECK violations, so rows rejected as invalid are reported as conflicts;
+    the ansible_base.backends.sqlite3 engine skips only uniqueness conflicts, as PostgreSQL does.
+    Warn once per connection in that case. The "already warned" flag lives on the connection
+    rather than in module state: it is only ever set when the problematic engine is actually
+    detected, so healthy connections (PostgreSQL, SQL Server, the DAB sqlite backend) never carry
+    it, and it clears with the connection's lifecycle.
     """
-    if connection.alias in _warned_insert_or_ignore_aliases:
+    if connection.vendor != 'microsoft' and (not connection.features.supports_ignore_conflicts or not connection.features.can_return_rows_from_bulk_insert):
+        raise NotSupportedError('This backend cannot return rows from inserts ignoring conflicts.')
+    if getattr(connection, '_dab_warned_insert_or_ignore', False):
         return
     if 'OR IGNORE' in connection.ops.insert_statement(on_conflict=OnConflict.IGNORE):
-        _warned_insert_or_ignore_aliases.add(connection.alias)
+        connection._dab_warned_insert_or_ignore = True
         logger.warning(
             'Database %r ignores conflicts with INSERT OR IGNORE, which also skips NOT NULL and CHECK violations; '
             'bulk_create_ignoring_conflicts will report those rows as conflicts. On SQLite, use the ansible_base.backends.sqlite3 engine.',
@@ -183,9 +190,7 @@ def bulk_create_ignoring_conflicts(
     identity = _validate_insert(model, objs, identity_fields)
     using = using or router.db_for_write(model)
     connection = connections[using]
-    if connection.vendor != 'microsoft' and (not connection.features.supports_ignore_conflicts or not connection.features.can_return_rows_from_bulk_insert):
-        raise NotSupportedError('This backend cannot return rows from inserts ignoring conflicts.')
-    _warn_if_insert_or_ignore(connection)
+    _check_backend(connection)
     for obj in objs:
         obj._prepare_related_fields_for_save(operation_name='bulk_create')
 
