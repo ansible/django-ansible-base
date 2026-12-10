@@ -1,6 +1,6 @@
 import logging
 import re
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Iterable, Optional
 
 from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist
@@ -238,32 +238,45 @@ def _role_missing_error(role: Optional[str]) -> TranslatedString:
     return _("RoleDefinition {role} doesn't exist").format(role=role)
 
 
-def _get_role_definition(
-    role: Optional[str],
-    role_definition_cache: Optional[Dict[Optional[str], Optional['RoleDefinition']]] = None,
-) -> Optional['RoleDefinition']:
+def _get_role_definition(role: Optional[str]) -> Optional['RoleDefinition']:
     """
-    Look up a RoleDefinition by name, memoizing the result in the optional role_definition_cache dict.
-
-    Authenticator maps of type team/organization/role all validate their role on
-    every login (see create_claims). A deployment typically reuses the same role
-    name on most maps, so without a cache that is one RoleDefinition query per
-    map per login (AAP-102003). Returns None when the role does not exist.
+    Look up a single RoleDefinition by name. Returns None when the role does not exist.
     """
     from ansible_base.rbac.models import RoleDefinition
 
-    if role_definition_cache is None:
-        try:
-            return RoleDefinition.objects.get(name=role)
-        except ObjectDoesNotExist:
-            return None
+    try:
+        return RoleDefinition.objects.get(name=role)
+    except ObjectDoesNotExist:
+        return None
 
-    if role not in role_definition_cache:
-        try:
-            role_definition_cache[role] = RoleDefinition.objects.get(name=role)
-        except ObjectDoesNotExist:
-            role_definition_cache[role] = None
-    return role_definition_cache[role]
+
+def get_role_definitions_by_name(role_names: Iterable[Optional[str]]) -> Dict[Optional[str], Optional['RoleDefinition']]:
+    """
+    Bulk-resolve RoleDefinitions by name, covering all role lookups a login needs.
+
+    Authenticator maps of type team/organization/role validate their role on
+    every login (see create_claims). Resolving those roles map-by-map costs one
+    RoleDefinition query per distinct role name per login, so create_claims
+    stages the applicable maps first and resolves all of their (dynamically
+    expanded) role names here in a single query (AAP-102003). content_type is
+    prefetched because role validation reads it.
+
+    Returns a dict mapping each requested name to its RoleDefinition. Names
+    that do not resolve are mapped to None so callers can treat the dict as
+    the complete universe of resolved roles and never re-query them (empty
+    names can never resolve and are covered the same way). Returns an empty
+    dict when RBAC is not installed.
+    """
+    if not _is_rbac_installed():
+        return {}
+
+    from ansible_base.rbac.models import RoleDefinition
+
+    role_definitions: Dict[Optional[str], Optional['RoleDefinition']] = {role_name: None for role_name in role_names}
+    query_names = [name for name in role_definitions if name]
+    if query_names:
+        role_definitions.update({rd.name: rd for rd in RoleDefinition.objects.filter(name__in=query_names).select_related('content_type')})
+    return role_definitions
 
 
 def check_role_type(
@@ -272,7 +285,7 @@ def check_role_type(
     org: Optional[str],
     team: Optional[str],
     *,
-    role_definition_cache: Optional[Dict[Optional[str], Optional['RoleDefinition']]] = None,
+    role_definitions: Optional[Dict[Optional[str], Optional['RoleDefinition']]] = None,
 ) -> dict[str, TranslatedString]:
     errors = {}
 
@@ -280,7 +293,14 @@ def check_role_type(
         errors['role'] = _("You specified a role without RBAC installed ")
         return errors  # type: ignore[return-value]
 
-    rbac_role = _get_role_definition(role, role_definition_cache=role_definition_cache)
+    if role_definitions is None:
+        # Single-lookup path, used by the authenticator map serializer.
+        rbac_role = _get_role_definition(role)
+    else:
+        # Pre-resolved path, used by create_claims. The dict is the complete
+        # universe of resolved roles (see get_role_definitions_by_name), so a
+        # miss here means the role does not exist.
+        rbac_role = role_definitions.get(role)
 
     if rbac_role is None:
         errors['role'] = _role_missing_error(role)

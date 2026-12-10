@@ -4,7 +4,13 @@ import pytest
 from django.core.exceptions import ObjectDoesNotExist
 
 from ansible_base.authentication.models.authenticator_map import AuthenticatorMap
-from ansible_base.authentication.utils.authenticator_map import check_expansion_syntax, check_role_type, expand_syntax, has_expansion
+from ansible_base.authentication.utils.authenticator_map import (
+    check_expansion_syntax,
+    check_role_type,
+    expand_syntax,
+    get_role_definitions_by_name,
+    has_expansion,
+)
 
 # check_role_type is tested mostly through the serializer; the direct tests at the
 # bottom cover paths the serializer cannot reach (RBAC not installed, unresolvable
@@ -272,3 +278,22 @@ def test_check_role_type_unresolvable_content_type():
         errors = check_role_type('organization', 'Ghost Role', 'some-org', None)
 
     assert errors == {'role': "RoleDefinition Ghost Role doesn't exist"}
+
+
+@pytest.mark.django_db
+def test_get_role_definitions_by_name(system_role):
+    """Bulk resolution maps every requested name to its RoleDefinition.
+
+    Unresolvable names (missing roles, plus the None/empty names expansion can
+    produce) are seeded as None so callers never re-query them. With RBAC not
+    installed nothing is resolved at all.
+    """
+    resolved = get_role_definitions_by_name([system_role.name, 'No Such Role', None, ''])
+
+    assert resolved[system_role.name] == system_role
+    assert set(resolved) == {system_role.name, 'No Such Role', None, ''}
+    for name in ['No Such Role', None, '']:
+        assert resolved[name] is None
+
+    with mock.patch('ansible_base.authentication.utils.authenticator_map._is_rbac_installed', return_value=False):
+        assert get_role_definitions_by_name([system_role.name]) == {}

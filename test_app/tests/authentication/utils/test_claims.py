@@ -6,6 +6,9 @@ import pytest
 
 from ansible_base.authentication.models import AuthenticatorMap, AuthenticatorUser
 from ansible_base.authentication.utils import claims
+from ansible_base.lib.utils.auth import get_organization_model
+from ansible_base.rbac import permission_registry
+from ansible_base.rbac.models import RoleDefinition
 from test_app.tests.authentication.conftest import ORG_ADMIN_ROLE_NAME, ORG_MEMBER_ROLE_NAME, SYSTEM_ROLE_NAME, TEAM_ADMIN_ROLE_NAME, TEAM_MEMBER_ROLE_NAME
 
 
@@ -2983,12 +2986,14 @@ class TestCreateClaimsQueryCount:
             claims.create_claims(local_authenticator, 'testuser', {'email': 'test@example.com'}, [])
 
     @pytest.mark.parametrize('num_maps', [10, 50])
-    def test_many_org_maps_query_count(self, num_maps, local_authenticator, django_assert_num_queries):
+    def test_many_org_maps_query_count(self, num_maps, local_authenticator, org_admin_rd, django_assert_num_queries):
         """create_claims must not issue N+1 queries for N organization maps (AAP-102003).
 
         Mirrors the gateway scale scenario: 90% never-triggered maps, 10% always,
-        all referencing the same role name. The shared RoleDefinition lookup must
-        be cached across maps instead of queried once per map.
+        all referencing the same role name. Every distinct role name (here just
+        one) must be resolved by a single bulk lookup instead of one
+        RoleDefinition query per map. The claims are asserted as well, so the
+        test can not pass via maps silently skipped as invalid.
         """
         for i in range(num_maps):
             AuthenticatorMap.objects.create(
@@ -3001,5 +3006,50 @@ class TestCreateClaimsQueryCount:
                 order=i,
             )
 
-        with django_assert_num_queries(2):  # maps + one cached RoleDefinition lookup
-            claims.create_claims(local_authenticator, 'testuser', {}, [])
+        with django_assert_num_queries(2):  # maps + one bulk RoleDefinition lookup
+            results = claims.create_claims(local_authenticator, 'testuser', {}, [])
+
+        # The applicable maps must have actually applied, not skipped
+        org = f'Basic Org {num_maps - 1}'
+        assert results['claims']['organization_membership'][org] is True
+        assert results['claims']['rbac_roles']['organizations'][org]['roles'][ORG_ADMIN_ROLE_NAME] is True
+
+    @pytest.mark.parametrize('num_maps', [10, 50])
+    def test_many_org_maps_distinct_roles_query_count(self, num_maps, local_authenticator, django_assert_num_queries):
+        """create_claims must not issue N+1 queries for N distinct role names (AAP-102003).
+
+        Unlike test_many_org_maps_query_count each applicable map resolves to a
+        different role, so name-based caching cannot cap the queries: all
+        distinct role names must be resolved by one bulk lookup (with their
+        content types) for the query count to stay flat as the number of
+        distinct roles grows. The claims are asserted as well, so the test can
+        not pass via maps silently skipped as invalid.
+        """
+        org_ct = permission_registry.content_type_model.objects.get_for_model(get_organization_model())
+        for i in range(num_maps):
+            RoleDefinition.objects.create(name=f'{ORG_ADMIN_ROLE_NAME} {i}', content_type=org_ct)
+            AuthenticatorMap.objects.create(
+                name=f'org-map-distinct-{i}',
+                authenticator=local_authenticator,
+                map_type='organization',
+                role=f'{ORG_ADMIN_ROLE_NAME} {i}',
+                organization=f'Distinct Org {i}',
+                triggers={'never': {}} if i < round(num_maps * 0.9) else {'always': {}},
+                order=i,
+            )
+
+        with django_assert_num_queries(2):  # maps + one bulk RoleDefinition lookup
+            results = claims.create_claims(local_authenticator, 'testuser', {}, [])
+
+        applicable = range(round(num_maps * 0.9), num_maps)
+        denied = range(round(num_maps * 0.9))
+        for i in applicable:
+            org = f'Distinct Org {i}'
+            role = f'{ORG_ADMIN_ROLE_NAME} {i}'
+            assert results['claims']['organization_membership'][org] is True
+            assert results['claims']['rbac_roles']['organizations'][org]['roles'][role] is True
+        # The never-triggered maps apply as denials, not silently nothing
+        for i in denied:
+            org = f'Distinct Org {i}'
+            assert results['claims']['organization_membership'][org] is False
+            assert results['claims']['rbac_roles']['organizations'][org]['roles'][f'{ORG_ADMIN_ROLE_NAME} {i}'] is False
