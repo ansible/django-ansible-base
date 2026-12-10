@@ -162,3 +162,36 @@ class TestVerifyRbacConsistency:
         assert results['N1']['passed'] is False
         assert results['N1']['total_violations'] == 1
         assert results['N7a']['passed'] is True
+
+    def test_sample_bounding_in_report(self, rando, organization, org_view_role, capsys):
+        """More than SAMPLE_LIMIT violations are summarized, not all printed."""
+        orgs = [Organization.objects.create(name=f'overflow_org_{i}') for i in range(12)]
+        for org in orgs:
+            org_view_role.give_permission(rando, org)
+        RoleUserAssignment.objects.update(object_ansible_id=None)
+
+        with pytest.raises(CommandError, match='N1'):
+            call_command('verify_rbac_consistency')
+        out = capsys.readouterr().out
+        assert 'N1: FAIL - 12 violation(s)' in out
+        # 10 samples are printed, the remaining 2 are summarized
+        assert out.count('RoleUserAssignment id=') == 10
+        assert '... and 2 more' in out
+
+    def test_unknown_content_type_treated_as_safe(self, rando, organization, org_view_role, capsys):
+        """A content type whose model cannot be resolved must not crash N7c or false-positive."""
+        from unittest.mock import patch
+
+        from ansible_base.resource_registry.management.commands import verify_rbac_consistency as command_module
+
+        command_module._uuid_pk_cache.clear()
+        org_view_role.give_permission(rando, organization)
+
+        with patch.object(command_module.apps, 'get_model', side_effect=LookupError):
+            call_command('verify_rbac_consistency')
+        out = capsys.readouterr().out
+        # unknown models are conservatively treated as UUID-pk (skipped), never flagged
+        assert 'N7c: FAIL' not in out
+        assert 'All 4 invariant checks passed' in out
+        # do not leak the poisoned cache entry into other tests
+        command_module._uuid_pk_cache.clear()
