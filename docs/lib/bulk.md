@@ -16,7 +16,9 @@ created = bulk_create_ignoring_conflicts(
 
 The result contains the original input instances that were inserted, in input
 order, with their primary keys and Django database state populated. Conflicting
-objects are omitted and remain unsaved. Repeated identities within a batch consume
+objects are omitted and remain unsaved. An object is treated as a conflict, and
+omitted, when it violates any unique constraint on the model, not only the identity
+fields; use `identity_fields` that match the constraint you expect to collide on. Repeated identities within a batch consume
 one returned row per object. Use Python object identity, rather than model equality,
 to identify which input instances were skipped.
 
