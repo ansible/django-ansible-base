@@ -179,7 +179,7 @@ def test_insert_or_ignore_backend_warns_once(caplog):
     objs = [User(username='or-ignore-1'), User(username='or-ignore-2')]
     with (
         mock.patch.object(connection.ops, 'insert_statement', return_value='INSERT OR IGNORE INTO'),
-        mock.patch.object(bulk, '_warned_insert_or_ignore_aliases', set()),
+        mock.patch.object(connection, '_dab_warned_insert_or_ignore', False, create=True),
         mock.patch.object(bulk, '_insert_batch', return_value=[]),
         caplog.at_level(logging.WARNING, logger=bulk.logger.name),
     ):
