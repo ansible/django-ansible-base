@@ -19,7 +19,7 @@ ModelT = TypeVar('ModelT', bound=Model)
 def _validate_insert(model: type[ModelT], objs: list[ModelT], identity_fields: Sequence[str]) -> list[Field]:
     """Validate supported objects and resolve identity names to model fields."""
     opts = model._meta
-    for parent in opts.all_parents:
+    for parent in opts.get_parent_list():
         if parent._meta.concrete_model is not opts.concrete_model:
             raise ValueError("Can't bulk create a multi-table inherited model")
     if any(obj.pk is not None for obj in objs):
