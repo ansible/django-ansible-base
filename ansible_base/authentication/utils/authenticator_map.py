@@ -1,6 +1,6 @@
 import logging
 import re
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Iterable, Optional
 
 from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist
@@ -13,6 +13,9 @@ from ansible_base.lib.utils.string import is_empty
 from ansible_base.lib.utils.typing import TranslatedString
 
 logger = logging.getLogger('ansible_base.authentication.utils.authenticator_map')
+
+if TYPE_CHECKING:
+    from ansible_base.rbac.models import RoleDefinition
 
 _EXPANSION_FIELDS = ['organization', 'role', 'team']
 _EXPANSION_RE = re.compile(r'{%\s*for_attr_value\(([^(%})]+)\)\s*%}')
@@ -230,17 +233,72 @@ def _role_map_type_errors(
     return errors
 
 
-def check_role_type(map_type: Optional[str], role: Optional[str], org: Optional[str], team: Optional[str]) -> dict[str, TranslatedString]:
+def _role_missing_error(role: Optional[str]) -> TranslatedString:
+    """Error message for a role that cannot be resolved to a RoleDefinition."""
+    return _("RoleDefinition {role} doesn't exist").format(role=role)
+
+
+def get_role_definitions_by_name(role_names: Iterable[Optional[str]]) -> Dict[Optional[str], Optional['RoleDefinition']]:
+    """
+    Bulk-resolve RoleDefinitions by name, covering all role lookups a login needs.
+
+    Authenticator maps of type team/organization/role validate their role on
+    every login (see create_claims). Resolving those roles map-by-map costs one
+    RoleDefinition query per distinct role name per login, so create_claims
+    stages the applicable maps first and resolves all of their (dynamically
+    expanded) role names here in a single query (AAP-102003). content_type is
+    prefetched because role validation reads it. Single-name lookups (the
+    authenticator map serializer) share this code path.
+
+    Returns a dict mapping each requested name to its RoleDefinition. Names
+    that do not resolve are mapped to None so callers can treat the dict as
+    the complete universe of resolved roles and never re-query them (empty
+    names can never resolve and are covered the same way). Returns an empty
+    dict when RBAC is not installed; no query runs for an empty name set.
+    """
+    if not _is_rbac_installed():
+        return {}
+
+    from ansible_base.rbac.models import RoleDefinition
+
+    role_definitions: Dict[Optional[str], Optional['RoleDefinition']] = dict.fromkeys(role_names, None)
+    query_names = [name for name in role_definitions if name]
+    if query_names:
+        role_definitions.update({rd.name: rd for rd in RoleDefinition.objects.filter(name__in=query_names).select_related('content_type')})
+    return role_definitions
+
+
+def check_role_type(
+    map_type: Optional[str],
+    role: Optional[str],
+    org: Optional[str],
+    team: Optional[str],
+    *,
+    role_definitions: Optional[Dict[Optional[str], Optional['RoleDefinition']]] = None,
+) -> dict[str, TranslatedString]:
     errors = {}
 
     if not _is_rbac_installed():
         errors['role'] = _("You specified a role without RBAC installed ")
         return errors  # type: ignore[return-value]
 
-    from ansible_base.rbac.models import RoleDefinition
+    if role_definitions is None:
+        # Single-lookup path, used by the authenticator map serializer. The
+        # RoleDefinition import stays lazy inside the helper because RBAC is
+        # optional; the RBAC-installed guard above already ran, so the lookup
+        # runs for this one name only.
+        rbac_role = get_role_definitions_by_name([role]).get(role)
+    else:
+        # Pre-resolved path, used by create_claims. The dict is the complete
+        # universe of resolved roles (see get_role_definitions_by_name), so a
+        # miss here means the role does not exist.
+        rbac_role = role_definitions.get(role)
+
+    if rbac_role is None:
+        errors['role'] = _role_missing_error(role)
+        return errors  # type: ignore[return-value]
 
     try:
-        rbac_role = RoleDefinition.objects.get(name=role)
         is_system_role = rbac_role.content_type is None
 
         if is_system_role and map_type == 'role':
@@ -256,6 +314,6 @@ def check_role_type(map_type: Optional[str], role: Optional[str], org: Optional[
         errors.update(_object_scoped_role_errors(map_type, is_org_role, is_team_role))
 
     except ObjectDoesNotExist:
-        errors['role'] = _("RoleDefinition {role} doesn't exist").format(role=role)
+        errors['role'] = _role_missing_error(role)
 
     return errors  # type: ignore[return-value]
