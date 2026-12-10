@@ -44,3 +44,15 @@ other backends raise `NotSupportedError`. On SQLite, use the
 `ansible_base.backends.sqlite3` engine — the stock engine's `INSERT OR IGNORE` also
 swallows NOT NULL/CHECK (the utility warns once per connection); the DAB engine
 uses `INSERT ... ON CONFLICT DO NOTHING`, matching PostgreSQL.
+
+## Three entry points for conflict-tolerant bulk insert
+
+All three route SQL Server through the same `MSSQLSafeQuerySet` (see
+[Transparent bulk writes](../mssql-compatibility-guide.md#transparent-bulk-writes));
+they differ in return value and what the model must provide:
+
+| Entry point | Returns | Requires |
+| --- | --- | --- |
+| `Model.objects.bulk_create(ignore_conflicts=True)` | input objects | `MSSQLSafeManager` on the model |
+| `ansible_base.lib.mssql.bulk.bulk_create(model, objs, ignore_conflicts=True)` | input objects | nothing (migrations, historical models) |
+| `bulk_create_ignoring_conflicts(...)` (this utility) | inserted rows only, with PKs | nothing; cross-vendor (RBAC, callback) |
