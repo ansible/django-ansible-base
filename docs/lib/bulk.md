@@ -22,9 +22,10 @@ compare by Python object identity to find which inputs were skipped. An object i
 a conflict when it violates **any** unique constraint, not only `identity_fields`,
 so pick `identity_fields` that match the constraint you expect to collide on.
 
-`identity_fields` must unambiguously identify the row and keep their values during
-insertion (include every component, e.g. partition keys). A returned row matching
-no input raises and rolls back rather than being treated as a conflict.
+`identity_fields` must unambiguously identify each row and keep their values
+through the insert (include every component, e.g. partition keys). If they don't —
+so an inserted row can't be matched back to an input object — the call raises and
+rolls back instead of returning a wrong result.
 
 All batches run in one transaction with a savepoint, so a failed batch rolls back
 earlier ones. Writes go through the router unless `using` is given; `batch_size` is
