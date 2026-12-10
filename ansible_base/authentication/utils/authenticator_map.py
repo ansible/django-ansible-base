@@ -272,7 +272,7 @@ def get_role_definitions_by_name(role_names: Iterable[Optional[str]]) -> Dict[Op
 
     from ansible_base.rbac.models import RoleDefinition
 
-    role_definitions: Dict[Optional[str], Optional['RoleDefinition']] = {role_name: None for role_name in role_names}
+    role_definitions: Dict[Optional[str], Optional['RoleDefinition']] = dict.fromkeys(role_names, None)
     query_names = [name for name in role_definitions if name]
     if query_names:
         role_definitions.update({rd.name: rd for rd in RoleDefinition.objects.filter(name__in=query_names).select_related('content_type')})
