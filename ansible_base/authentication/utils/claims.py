@@ -167,31 +167,32 @@ def create_claims(authenticator: Authenticator, username: str, attrs: dict, grou
     # query, content types included so validation below is query-free. Names
     # that do not resolve are seeded as None. When no role-type map applied,
     # or RBAC is not installed, nothing is queried at all.
-    role_definitions = {}
-    if staged_role_maps:
-        role_names = {expanded_values.get('role', None) for _, _, expanded_values_list in staged_role_maps for expanded_values in expanded_values_list}
-        role_definitions = get_role_definitions_by_name(role_names)
+    role_names = {expanded_values.get('role', None) for _, _, expanded_values_list in staged_role_maps for expanded_values in expanded_values_list}
+    role_definitions = get_role_definitions_by_name(role_names)
 
     # Validate and apply the staged actions in original map order, keeping the
     # last-writer-wins semantics for repeated organizations/teams/roles.
     for auth_map, has_permission, expanded_values_list in staged_role_maps:
+        # A map is understood when at least one of its expansions applies, even
+        # when another expansion was skipped as invalid.
         understood_map = False
         for expanded_values in expanded_values_list:
             expanded_organization = expanded_values.get('organization', None)
             expanded_team = expanded_values.get('team', None)
             expanded_role = expanded_values.get('role', None)
 
-            if (
-                role_errors := check_role_type(
-                    map_type=auth_map.map_type,
-                    role=expanded_role,
-                    team=expanded_team,
-                    org=expanded_organization,
-                    role_definitions=role_definitions,
-                )
-            ) != {}:
+            role_errors = check_role_type(
+                map_type=auth_map.map_type,
+                role=expanded_role,
+                team=expanded_team,
+                org=expanded_organization,
+                role_definitions=role_definitions,
+            )
+            if role_errors:
                 logger.info(f"[{tracking_id}] Map type {auth_map.map_type} of rule {auth_map.name} had an invalid role type and will be skipped {role_errors}")
-            elif auth_map.map_type in ['team', 'role'] and not is_empty(expanded_organization) and not is_empty(expanded_team) and not is_empty(expanded_role):
+                continue
+
+            if auth_map.map_type in ['team', 'role'] and not is_empty(expanded_organization) and not is_empty(expanded_team) and not is_empty(expanded_role):
                 if expanded_organization not in org_team_mapping:
                     org_team_mapping[expanded_organization] = {}
                 org_team_mapping[expanded_organization][expanded_team] = has_permission

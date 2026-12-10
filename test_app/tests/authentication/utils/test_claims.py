@@ -3053,3 +3053,42 @@ class TestCreateClaimsQueryCount:
             org = f'Distinct Org {i}'
             assert results['claims']['organization_membership'][org] is False
             assert results['claims']['rbac_roles']['organizations'][org]['roles'][f'{ORG_ADMIN_ROLE_NAME} {i}'] is False
+
+    @pytest.mark.parametrize('num_dynamic_roles', [5, 20])
+    def test_dynamic_expanded_roles_query_count(self, num_dynamic_roles, local_authenticator, django_assert_num_queries):
+        """Dynamically expanded role names must be bulk-loaded, in expansion order (AAP-102003).
+
+        The maps do not carry static role names: each resolves its role from the
+        user's attributes at evaluation time ({% for_attr_value %}), so the set of
+        distinct names is only known after expansion. This is the central case
+        that motivates the staged flow: every dynamically resolved name must go
+        through the single bulk lookup, and the expansions must be applied in
+        their original order.
+        """
+        org_ct = permission_registry.content_type_model.objects.get_for_model(get_organization_model())
+        dynamic_role_names = [f'{ORG_ADMIN_ROLE_NAME} dynamic {i}' for i in range(num_dynamic_roles)]
+        for name in dynamic_role_names:
+            RoleDefinition.objects.create(name=name, content_type=org_ct)
+
+        for i in range(3):
+            AuthenticatorMap.objects.create(
+                name=f'org-map-dynamic-{i}',
+                authenticator=local_authenticator,
+                map_type='organization',
+                role='{% for_attr_value(user_roles) %}',
+                organization=f'Dynamic Org {i}',
+                triggers={'always': {}},
+                order=i,
+            )
+
+        attrs = {'user_roles': list(dynamic_role_names)}
+
+        with django_assert_num_queries(2):  # maps + one bulk RoleDefinition lookup
+            results = claims.create_claims(local_authenticator, 'testuser', attrs, [])
+
+        for i in range(3):
+            org = f'Dynamic Org {i}'
+            assert results['claims']['organization_membership'][org] is True
+            # No expansion overwrote another (distinct roles), so the insertion
+            # order of the roles mapping is the original application order.
+            assert list(results['claims']['rbac_roles']['organizations'][org]['roles']) == dynamic_role_names

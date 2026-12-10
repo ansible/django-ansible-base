@@ -238,18 +238,6 @@ def _role_missing_error(role: Optional[str]) -> TranslatedString:
     return _("RoleDefinition {role} doesn't exist").format(role=role)
 
 
-def _get_role_definition(role: Optional[str]) -> Optional['RoleDefinition']:
-    """
-    Look up a single RoleDefinition by name. Returns None when the role does not exist.
-    """
-    from ansible_base.rbac.models import RoleDefinition
-
-    try:
-        return RoleDefinition.objects.get(name=role)
-    except ObjectDoesNotExist:
-        return None
-
-
 def get_role_definitions_by_name(role_names: Iterable[Optional[str]]) -> Dict[Optional[str], Optional['RoleDefinition']]:
     """
     Bulk-resolve RoleDefinitions by name, covering all role lookups a login needs.
@@ -259,13 +247,14 @@ def get_role_definitions_by_name(role_names: Iterable[Optional[str]]) -> Dict[Op
     RoleDefinition query per distinct role name per login, so create_claims
     stages the applicable maps first and resolves all of their (dynamically
     expanded) role names here in a single query (AAP-102003). content_type is
-    prefetched because role validation reads it.
+    prefetched because role validation reads it. Single-name lookups (the
+    authenticator map serializer) share this code path.
 
     Returns a dict mapping each requested name to its RoleDefinition. Names
     that do not resolve are mapped to None so callers can treat the dict as
     the complete universe of resolved roles and never re-query them (empty
     names can never resolve and are covered the same way). Returns an empty
-    dict when RBAC is not installed.
+    dict when RBAC is not installed; no query runs for an empty name set.
     """
     if not _is_rbac_installed():
         return {}
@@ -294,8 +283,11 @@ def check_role_type(
         return errors  # type: ignore[return-value]
 
     if role_definitions is None:
-        # Single-lookup path, used by the authenticator map serializer.
-        rbac_role = _get_role_definition(role)
+        # Single-lookup path, used by the authenticator map serializer. The
+        # RoleDefinition import stays lazy inside the helper because RBAC is
+        # optional; the RBAC-installed guard above already ran, so the lookup
+        # runs for this one name only.
+        rbac_role = get_role_definitions_by_name([role]).get(role)
     else:
         # Pre-resolved path, used by create_claims. The dict is the complete
         # universe of resolved roles (see get_role_definitions_by_name), so a

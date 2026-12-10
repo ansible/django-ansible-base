@@ -265,16 +265,19 @@ def test_check_role_type_unresolvable_content_type():
     """A RoleDefinition whose content_type cannot be resolved is reported as a missing role.
 
     The dangling content_type foreign key cannot be created for real (the database
-    level constraint rejects it), so the lookup result is mocked instead.
+    level constraint rejects it), so the bulk lookup result is mocked instead.
     """
     from ansible_base.rbac.models import RoleDefinition
 
     class GhostRoleDefinition:
+        name = 'Ghost Role'
+
         @property
         def content_type(self):
             raise ObjectDoesNotExist('content type cannot be resolved')
 
-    with mock.patch.object(RoleDefinition.objects, 'get', return_value=GhostRoleDefinition()):
+    with mock.patch.object(RoleDefinition.objects, 'filter') as filter_mock:
+        filter_mock.return_value.select_related.return_value = [GhostRoleDefinition()]
         errors = check_role_type('organization', 'Ghost Role', 'some-org', None)
 
     assert errors == {'role': "RoleDefinition Ghost Role doesn't exist"}
