@@ -94,6 +94,8 @@ def _resolve_team_organization_references(
     for team in team_cls.objects.filter(resource__ansible_id__in=team_ansible_ids).values(
         'resource__ansible_id', 'organization__resource__ansible_id', 'organization__name'
     ):
+        if team['organization__resource__ansible_id'] is None:
+            continue
         team_ansible_id = str(team['resource__ansible_id'])
         org_ansible_id = str(team['organization__resource__ansible_id'])
         org_name = team['organization__name']
@@ -150,7 +152,7 @@ def _build_objects_and_roles(
 
     # Single loop: build object_arrays and object_roles
     for assignment in get_user_object_roles(user):
-        if assignment.aid is None:
+        if assignment.aid is None or assignment.resource_name is None:
             continue
 
         role_name = assignment.rd_name
@@ -335,7 +337,11 @@ def get_or_create_resource(objects: dict, content_type: str, data: dict) -> Tupl
     # The resource was missing so we need to create its stub
     if content_type == 'team':
         # For a team we first have to make sure the org is there
-        org_id = data['org']
+        org_id = data.get('org')
+        if org_id is None:
+            # Claims for a team whose organization could not be resolved (e.g. missing Resource entry) carry no org reference
+            logger.warning(f"Team {object_ansible_id} has no organization reference in claims, skipping")
+            return None, None
         organization_data = objects["organization"][org_id]
 
         # Now that we have the org we can build a team
