@@ -1,3 +1,4 @@
+import contextlib
 import logging
 from typing import Any, Optional
 
@@ -157,3 +158,53 @@ def collect_ai_description_metadata(endpoints: Optional[list[tuple[str, str, str
                 continue
 
     return endpoints
+
+
+def _walk_url_patterns(url_patterns, callbacks):
+    """Recursively collect view callbacks from Django URL patterns."""
+    for pattern in url_patterns:
+        if hasattr(pattern, 'url_patterns'):
+            _walk_url_patterns(pattern.url_patterns, callbacks)
+        elif hasattr(pattern, 'callback') and pattern.callback is not None:
+            callbacks.add(pattern.callback)
+
+
+def _collect_dab_url_callbacks():
+    """Collect all view callbacks registered through DAB's URL modules.
+
+    Collects from dynamic_urls (api_version_urls, api_urls, root_urls) and
+    from DAB modules that register URLs outside of dynamic_urls (resource
+    registry, RBAC service API).
+    """
+    from ansible_base.lib.dynamic_config.dynamic_urls import api_urls, api_version_urls, root_urls
+
+    callbacks = set()
+    for url_patterns in [api_version_urls, api_urls, root_urls]:
+        _walk_url_patterns(url_patterns, callbacks)
+
+    with contextlib.suppress(ImportError):
+        from ansible_base.resource_registry.urls import urlpatterns as resource_urls
+
+        _walk_url_patterns(resource_urls, callbacks)
+
+    with contextlib.suppress(ImportError):
+        from ansible_base.rbac.service_api.urls import rbac_service_urls
+
+        _walk_url_patterns(rbac_service_urls, callbacks)
+
+    return callbacks
+
+
+def exclude_non_dab_endpoints(endpoints, **kwargs):
+    """Filter out endpoints not registered through DAB's URL modules.
+
+    Endpoints are kept only if their view callback was registered by one
+    of DAB's URL modules. This correctly handles AssociationResourceRouter
+    views whose dynamic classes always have __module__ in ansible_base
+    regardless of which router registered them.
+    """
+    if not endpoints:
+        return endpoints
+
+    dab_callbacks = _collect_dab_url_callbacks()
+    return [(path, path_regex, method, callback) for path, path_regex, method, callback in endpoints if callback in dab_callbacks]
