@@ -113,8 +113,6 @@ def _assignment_should_skip_sync(assignment):
     except LookupError:
         logger.warning(f'Skipping shared-model check for {assignment}: its content type model is missing locally')
         return False
-    if model is None:
-        return False
     if _should_skip_model_sync(model):
         logger.info(
             'Skipping reverse sync of %s because %s is not a shared resource type',

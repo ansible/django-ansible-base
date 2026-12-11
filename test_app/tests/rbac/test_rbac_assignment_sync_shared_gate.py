@@ -403,3 +403,70 @@ def test_flag_on_unregistered_model_skips_assignment_sync(rando, enable_reverse_
                 maybe_reverse_sync_assignment(assignment)
 
     mock_client.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_batch_sync_failure_is_logged_and_reraised(rando, caplog, enable_reverse_sync):  # noqa: F811
+    """A failed batch announcement must raise exactly as before, with a labeled log entry."""
+    import requests
+
+    rd = _make_organization_rd()
+    organization = Organization.objects.create(name='org-batchfail')
+    assignment = rd.give_permission(rando, organization)
+
+    with enable_reverse_sync():
+        with override_settings(RESOURCE_SERVER={'URL': 'http://gateway.example.com', 'SECRET_KEY': 'test-secret'}):
+            with patch('ansible_base.resource_registry.utils.sync_to_resource_server.get_current_user_resource_client') as mock_client:
+                mock_client.return_value.sync_assignments.side_effect = requests.exceptions.HTTPError(
+                    '400 Client Error: Bad Request for url: http://gateway.example.com/assign/'
+                )
+                with caplog.at_level('ERROR', logger='ansible_base.rbac.sync'):
+                    with pytest.raises(requests.exceptions.HTTPError):
+                        maybe_reverse_sync_assignments([assignment])
+
+    assert any(record.message.startswith('Failed to sync ') and record.exc_info is not None for record in caplog.records)
+
+
+@pytest.mark.django_db
+def test_unassignment_sync_failure_is_logged_and_reraised(rando, caplog, enable_reverse_sync):  # noqa: F811
+    """A failed revocation announcement must raise exactly as before, with a labeled log entry."""
+    import requests
+
+    rd = _make_organization_rd()
+    organization = Organization.objects.create(name='org-unassignfail')
+    rd.give_permission(rando, organization)
+
+    with enable_reverse_sync():
+        with override_settings(RESOURCE_SERVER={'URL': 'http://gateway.example.com', 'SECRET_KEY': 'test-secret'}):
+            with patch('ansible_base.resource_registry.utils.sync_to_resource_server.get_current_user_resource_client') as mock_client:
+                mock_client.return_value.sync_unassignment.side_effect = requests.exceptions.HTTPError(
+                    '400 Client Error: Bad Request for url: http://gateway.example.com/unassign/'
+                )
+                with caplog.at_level('ERROR', logger='ansible_base.rbac.sync'):
+                    with pytest.raises(requests.exceptions.HTTPError):
+                        maybe_reverse_sync_unassignment(rd, rando, organization)
+
+    assert any(record.message.startswith('Failed to sync unassignment') and record.exc_info is not None for record in caplog.records)
+
+
+@pytest.mark.django_db
+def test_gate_fails_open_when_registry_unavailable(rando, enable_reverse_sync):  # noqa: F811
+    """Without a resource registry the shared check can not classify a model, so it fails open.
+
+    The class-level flag remains the only opt out, the same rule the push signals use.
+    """
+    from ansible_base.rbac.sync import _should_skip_model_sync
+
+    rd = _make_organization_rd()
+    organization = Organization.objects.create(name='org-noreg')
+    assignment = rd.give_permission(rando, organization)
+
+    with patch('ansible_base.resource_registry.registry.get_registry', return_value=None):
+        assert _should_skip_model_sync(type(organization)) is False
+        with enable_reverse_sync():
+            with override_settings(RESOURCE_SERVER={'URL': 'http://gateway.example.com', 'SECRET_KEY': 'test-secret'}):
+                with patch('ansible_base.resource_registry.utils.sync_to_resource_server.get_current_user_resource_client') as mock_client:
+                    mock_client.return_value = MagicMock()
+                    maybe_reverse_sync_assignment(assignment)
+
+    mock_client.assert_called_once()
