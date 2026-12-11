@@ -14,7 +14,8 @@ of hitting the database's truncation error. The validator is vendor-checked
 at validation time and is inactive on every other database. Validation runs
 wherever field validators run — DRF serializers, model forms, and
 `full_clean()`; writes that bypass validators (for example `bulk_create` or
-direct ORM saves) still hit the database's truncation error on SQL Server.
+direct ORM saves) still hit the database's truncation error on SQL Server. (For
+conflict-aware bulk inserts, see [Bulk create ignoring conflicts](bulk.md).)
 
 ### Usage
 
