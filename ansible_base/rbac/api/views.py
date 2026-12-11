@@ -30,7 +30,7 @@ from ansible_base.rbac.api.serializers import (
     UserAccessListMixin,
 )
 from ansible_base.rbac.evaluations import has_super_permission
-from ansible_base.rbac.models import RoleDefinition
+from ansible_base.rbac.models import ObjectRole, RoleDefinition
 from ansible_base.rbac.permission_registry import permission_registry
 from ansible_base.rbac.policies import check_can_remove_assignment
 from ansible_base.rbac.validators import check_locally_managed, permissions_allowed_for_role, system_roles_enabled
@@ -426,7 +426,32 @@ class UserAccessViewSet(
                 role_definition__permissions__content_type=ct,
             ).values_list(actor_field, flat=True)
 
-        filters = Q(pk__in=obj_actor_ids) | Q(pk__in=global_actor_ids)
+        # Actors (users or teams) can also hold the relevant global permission by
+        # being a member of a team that has a global role for this permission or
+        # content_type. The direct global_actor_ids above only cover actors who
+        # hold the global role directly, so collect actors who inherit it via team
+        # membership. This mirrors the team->global traversal encoded in
+        # RoleDefinition.user_global_permissions so the access list agrees with
+        # permission evaluation.
+        team_model = get_team_model()
+        team_assignment_cls = team_model._meta.get_field('role_assignments').related_model
+        if permission:
+            global_team_ids = team_assignment_cls.objects.filter(
+                content_type=None,
+                role_definition__permissions=permission,
+            ).values_list('team_id', flat=True)
+        else:
+            global_team_ids = team_assignment_cls.objects.filter(
+                content_type=None,
+                role_definition__permissions__content_type=ct,
+            ).values_list('team_id', flat=True)
+        # Object roles whose holders obtain membership in those global teams
+        member_object_role_ids = ObjectRole.objects.filter(provides_teams__in=global_team_ids).values_list('id', flat=True)
+        member_actor_ids = assignment_cls.objects.filter(
+            object_role_id__in=member_object_role_ids,
+        ).values_list(actor_field, flat=True)
+
+        filters = Q(pk__in=obj_actor_ids) | Q(pk__in=global_actor_ids) | Q(pk__in=member_actor_ids)
         if actor_cls._meta.model_name == 'user':
             filters = filters | Q(is_superuser=True)
 
