@@ -154,14 +154,12 @@ def test_assignment_sync_unregistered_model_unchanged(rando, enable_reverse_sync
 
 
 @pytest.mark.django_db
-@pytest.mark.django_db
-@pytest.mark.django_db
-@pytest.mark.django_db
-def test_assignment_sync_honors_skip_flag(rando, enable_reverse_sync):  # noqa: F811
-    """The class-level _skip_reverse_resource_sync opt-out governs assignment sync too.
+def test_flag_on_shared_model_never_skips_assignment_sync(rando, enable_reverse_sync):  # noqa: F811
+    """A shared model keeps syncing even if it carries the class-level flag.
 
-    The resource registry push signals honor the same flag; assignment sync must
-    agree with the push behavior for any model that sets it.
+    The resource server tracks shared models, so their grants must always be
+    announced. Suppressing them would orphan grants announced before the flag
+    was set, and no later revocation could clean them up.
     """
     rd = _make_organization_rd()
     organization = Organization.objects.create(name='org-skipflag')
@@ -173,9 +171,10 @@ def test_assignment_sync_honors_skip_flag(rando, enable_reverse_sync):  # noqa: 
                 patch.object(Organization, '_skip_reverse_resource_sync', True, create=True),
                 patch('ansible_base.resource_registry.utils.sync_to_resource_server.get_current_user_resource_client') as mock_client,
             ):
+                mock_client.return_value = MagicMock()
                 maybe_reverse_sync_assignment(assignment)
 
-    mock_client.assert_not_called()
+    mock_client.return_value.sync_assignment.assert_called_once_with(assignment)
 
 
 def _make_remote_content_type():
@@ -228,8 +227,12 @@ def test_remote_object_unassignment_still_syncs(rando, enable_reverse_sync):  # 
 
 
 @pytest.mark.django_db
-def test_unassignment_sync_honors_skip_flag(rando, enable_reverse_sync):  # noqa: F811
-    """The class-level flag must govern unassignment exactly as it governs assignment."""
+def test_flag_on_shared_model_never_skips_unassignment_sync(rando, enable_reverse_sync):  # noqa: F811
+    """Revocation for a shared model is announced even if it carries the class-level flag.
+
+    Skipping it would leave the remote grant alive, and a later assignment
+    reconciliation could resurrect local access from that stale remote grant.
+    """
     rd = _make_organization_rd()
     organization = Organization.objects.create(name='org-flagskip')
     rd.give_permission(rando, organization)
@@ -240,9 +243,10 @@ def test_unassignment_sync_honors_skip_flag(rando, enable_reverse_sync):  # noqa
                 patch.object(Organization, '_skip_reverse_resource_sync', True, create=True),
                 patch('ansible_base.resource_registry.utils.sync_to_resource_server.get_current_user_resource_client') as mock_client,
             ):
+                mock_client.return_value = MagicMock()
                 maybe_reverse_sync_unassignment(rd, rando, organization)
 
-    mock_client.assert_not_called()
+    mock_client.return_value.sync_unassignment.assert_called_once_with(rd, rando, organization)
 
 
 @pytest.mark.django_db

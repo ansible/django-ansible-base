@@ -91,7 +91,10 @@ def _should_skip_model_sync(model) -> bool:
     classes have no _meta.label, so they are never skipped and keep syncing
     by object_id, as before this module existed.
     """
-    if _object_model_is_shared(model) is False:
+    shared = _object_model_is_shared(model)
+    if shared is True:
+        return False
+    if shared is False:
         return True
     return getattr(model, '_skip_reverse_resource_sync', False)
 
