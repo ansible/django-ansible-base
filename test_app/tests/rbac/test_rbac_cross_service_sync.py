@@ -68,7 +68,7 @@ def test_sync_object_deletion_success(inventory, enable_reverse_sync):  # noqa: 
 def test_maybe_reverse_sync_assignments_filters_and_batches():
     from ansible_base.rbac.sync import maybe_reverse_sync_assignments
 
-    first, second = MagicMock(), MagicMock()
+    first, second = MagicMock(content_type=None), MagicMock(content_type=None)
     with (
         patch('ansible_base.rbac.sync.reverse_sync_enabled_all_conditions', side_effect=[True, False]),
         patch('ansible_base.resource_registry.utils.sync_to_resource_server.get_current_user_resource_client') as get_client,
