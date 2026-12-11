@@ -1,3 +1,4 @@
+import contextlib
 import logging
 from typing import Any, Optional
 
@@ -181,18 +182,15 @@ def _collect_dab_url_callbacks():
     for url_patterns in [api_version_urls, api_urls, root_urls]:
         _walk_url_patterns(url_patterns, callbacks)
 
-    try:
+    with contextlib.suppress(ImportError):
         from ansible_base.resource_registry.urls import urlpatterns as resource_urls
 
         _walk_url_patterns(resource_urls, callbacks)
-    except ImportError:
-        pass
-    try:
+
+    with contextlib.suppress(ImportError):
         from ansible_base.rbac.service_api.urls import rbac_service_urls
 
         _walk_url_patterns(rbac_service_urls, callbacks)
-    except ImportError:
-        pass
 
     return callbacks
 
