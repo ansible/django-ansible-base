@@ -15,7 +15,7 @@ from ansible_base.authentication.jwk_client import (
 
 
 def _token(kid="key-id"):
-    return jwt.encode({"sub": "subject"}, "not-used", algorithm="HS256", headers={"kid": kid})
+    return jwt.encode({"sub": "subject"}, "not-used-secret-key-for-jwt-sha256-tests", algorithm="HS256", headers={"kid": kid})
 
 
 def _jwk_document(kid="key-id"):
@@ -83,7 +83,7 @@ def test_cached_jwk_client_with_zero_lifespan_ignores_existing_signing_key_cache
 
 def test_cached_jwk_client_rejects_tokens_without_a_kid():
     client = CachedJWKClient("https://issuer.example.com/keys")
-    token = jwt.encode({"sub": "subject"}, "not-used", algorithm="HS256")
+    token = jwt.encode({"sub": "subject"}, "not-used-secret-key-for-jwt-sha256-tests", algorithm="HS256")
     with pytest.raises(PyJWKClientError, match="missing kid"):
         client.get_signing_key_from_jwt(token)
 
@@ -735,7 +735,7 @@ def test_cached_jwk_client_refreshes_and_caches_a_signing_key():
 
 def test_cached_jwk_client_rejects_refresh_without_a_key_id():
     client = CachedJWKClient("https://issuer.example.com/keys")
-    token = jwt.encode({"sub": "subject"}, "not-used", algorithm="HS256")
+    token = jwt.encode({"sub": "subject"}, "not-used-secret-key-for-jwt-sha256-tests", algorithm="HS256")
 
     with pytest.raises(PyJWKClientError, match="missing kid"):
         client.refresh_signing_key_from_jwt(token)

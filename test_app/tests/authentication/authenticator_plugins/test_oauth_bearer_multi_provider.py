@@ -33,7 +33,7 @@ def _token(configuration, **overrides):
         "exp": int((datetime.now(timezone.utc) + timedelta(minutes=5)).timestamp()),
     }
     claims.update(overrides)
-    return jwt.encode(claims, "routing-only", algorithm="HS256")
+    return jwt.encode(claims, "routing-only-secret-key-for-jwt-sha256", algorithm="HS256")
 
 
 def _authenticate(plugin, token):
