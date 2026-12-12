@@ -635,7 +635,7 @@ class TestBulkGivePermissions:
         first = bulk_give_permissions(user_permissions=perms)
         assert len(first) == n  # all newly created
 
-        with patch('ansible_base.rbac.pipeline._fire_post_save') as mock_signal:
+        with patch('ansible_base.rbac.pipeline._audit_log_created') as mock_signal:
             second = bulk_give_permissions(user_permissions=perms)
             created_second_call = mock_signal.call_args[0][0]
 
@@ -681,15 +681,14 @@ class TestBulkGivePermissions:
 
         inv_rd.give_permission(user1, inv2)
 
-        with patch('ansible_base.rbac.pipeline._fire_post_save') as mock_signal:
+        with patch('ansible_base.rbac.pipeline._audit_log_created') as mock_signal:
             bulk_give_permissions(
                 user_permissions=[
                     (inv_rd, user1, inv1),
                     (inv_rd, user2, inv2),
                 ],
             )
-            # The create hook (_fire_post_save today, _audit_log_created end-state) receives
-            # only the newly-created assignments.
+            # The create hook (_audit_log_created) receives only the newly-created assignments.
             created_assignments = mock_signal.call_args[0][0]
             new_pairs = {(a.user_id, a.object_id) for a in created_assignments}
             assert (user1.pk, str(inv2.pk)) not in new_pairs, "Pre-existing assignment leaked into new set"
@@ -697,11 +696,8 @@ class TestBulkGivePermissions:
 
     @pytest.mark.skipif('ansible_base.activitystream' not in settings.INSTALLED_APPS, reason="activitystream not installed")
     def test_audit_log_created_end_state_path(self, organization, rando, inv_rd):
-        """_audit_log_created (the end-state audit path, not wired in during the AAP-90162
-        merge window) audits each created assignment once and no-ops on an empty list.
-
-        Called directly because _create_assignments temporarily uses _fire_post_save instead;
-        this keeps the restore target covered so the final cleanup PR is a safe swap-back.
+        """_audit_log_created (the audit path wired into _create_assignments) audits each
+        created assignment once and no-ops on an empty list.
         """
         inv = Inventory.objects.create(name='audit-endstate-inv', organization=organization)
         assignment = inv_rd.give_permission(rando, inv)
