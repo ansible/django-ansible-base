@@ -21,6 +21,9 @@ and Django state set. Conflicting objects are omitted from the returned list;
 compare by Python object identity to find which inputs were skipped. An object is
 a conflict when it violates **any** unique constraint, not only `identity_fields`,
 so pick `identity_fields` that match the constraint you expect to collide on.
+Because the backend — not this utility — decides what conflicts, a call skips
+duplicates only for the unique constraints the database actually enforces; a
+constraint that is absent on a given backend lets those rows insert instead of skip.
 
 `identity_fields` is a list of field names that together uniquely identify a row.
 List all of them — every column of the unique constraint, including any partition
