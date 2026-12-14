@@ -1,8 +1,7 @@
-import logging
 from unittest import mock
 
 import pytest
-from django.db import IntegrityError, connection, models
+from django.db import IntegrityError, NotSupportedError, connection, models
 from django.db.models.expressions import DatabaseDefault
 from django.db.models.functions import Now
 from django.test.utils import isolate_apps
@@ -175,19 +174,12 @@ def test_integrity_failure_raises_and_rolls_back_previous_batch(checked_row_mode
     assert all(obj.pk is None and obj._state.adding for obj in objs)
 
 
-def test_insert_or_ignore_backend_warns_once(caplog):
-    objs = [User(username='or-ignore-1'), User(username='or-ignore-2')]
-    with (
-        mock.patch.object(connection.ops, 'insert_statement', return_value='INSERT OR IGNORE INTO'),
-        mock.patch.object(connection, '_dab_warned_insert_or_ignore', False, create=True),
-        mock.patch.object(bulk, '_insert_batch', return_value=[]),
-        caplog.at_level(logging.WARNING, logger=bulk.logger.name),
-    ):
-        insert(objs[:1])
-        insert(objs[1:])
-    warnings = [r for r in caplog.records if r.name == bulk.logger.name]
-    assert len(warnings) == 1
-    assert 'ansible_base.backends.sqlite3' in warnings[0].getMessage()
+def test_insert_or_ignore_backend_rejected():
+    # Stock sqlite3 compiles ignoring to INSERT OR IGNORE, which can't honor the "only
+    # uniqueness conflicts are skipped" contract, so the utility rejects it outright.
+    with mock.patch.object(connection.ops, 'insert_statement', return_value='INSERT OR IGNORE INTO'):
+        with pytest.raises(NotSupportedError, match='ansible_base.backends.sqlite3'):
+            insert([User(username='or-ignore')])
 
 
 @pytest.fixture(scope="module")

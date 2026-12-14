@@ -45,8 +45,11 @@ through DAB's safe bulk adapter
 ([Transparent bulk writes](../mssql-compatibility-guide.md#transparent-bulk-writes));
 other backends raise `NotSupportedError`. On SQLite, use the
 `ansible_base.backends.sqlite3` engine — the stock engine's `INSERT OR IGNORE` also
-swallows NOT NULL/CHECK (the utility warns once per connection); the DAB engine
-uses `INSERT ... ON CONFLICT DO NOTHING`, matching PostgreSQL.
+swallows NOT NULL/CHECK, so it cannot honor the "only uniqueness conflicts are skipped"
+contract and the utility rejects it with `NotSupportedError`; the DAB engine
+uses `INSERT ... ON CONFLICT DO NOTHING`, matching PostgreSQL. (SQLite is a test/dev-only
+backend here, so this surfaces a misconfigured test immediately rather than diverging
+silently from production.)
 
 ## Three entry points for conflict-tolerant bulk insert
 
