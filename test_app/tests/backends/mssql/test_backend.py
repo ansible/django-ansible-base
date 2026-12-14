@@ -67,33 +67,39 @@ def test_return_rows_bulk_insert_explicit_opt_out(monkeypatch):
     assert seen["return_rows_bulk_insert"] is False
 
 
-def test_warns_on_unexpected_database_collation(monkeypatch, caplog):
+@pytest.mark.parametrize("unrelated_warning", [False, True])
+def test_warns_on_unexpected_database_collation(monkeypatch, caplog, unrelated_warning):
     "A BYO database provisioned elsewhere can carry the wrong collation; warn once per alias."
     mssql_base._collation_checked.clear()
     wrapper, _ = _wrapper_with_stubbed_init(monkeypatch, {"OPTIONS": {}}, collation="SQL_Latin1_General_CP1_CI_AS")
 
     with caplog.at_level(logging.WARNING):
+        if unrelated_warning:
+            logging.getLogger("unrelated.background").warning("Background warning must not affect collation assertions")
         wrapper.init_connection_state()
 
-    warnings = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    warnings = [record for record in caplog.records if record.name == mssql_base.logger.name and record.levelno >= logging.WARNING]
     assert len(warnings) == 1
     assert "SQL_Latin1_General_CP1_CI_AS" in warnings[0].getMessage()
     assert "Latin1_General_100_CS_AS" in warnings[0].getMessage()
 
     # the warning fires once per alias, not on every new connection
     wrapper.init_connection_state()
-    warnings = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    warnings = [record for record in caplog.records if record.name == mssql_base.logger.name and record.levelno >= logging.WARNING]
     assert len(warnings) == 1
 
 
-def test_no_collation_warning_when_collation_matches(monkeypatch, caplog):
+@pytest.mark.parametrize("unrelated_warning", [False, True])
+def test_no_collation_warning_when_collation_matches(monkeypatch, caplog, unrelated_warning):
     mssql_base._collation_checked.clear()
     wrapper, _ = _wrapper_with_stubbed_init(monkeypatch, {"OPTIONS": {}})
 
     with caplog.at_level(logging.WARNING):
+        if unrelated_warning:
+            logging.getLogger("unrelated.background").warning("Background warning must not affect collation assertions")
         wrapper.init_connection_state()
 
-    assert not [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert not [record for record in caplog.records if record.name == mssql_base.logger.name and record.levelno >= logging.WARNING]
 
 
 def test_collation_checked_once_per_alias(monkeypatch):
