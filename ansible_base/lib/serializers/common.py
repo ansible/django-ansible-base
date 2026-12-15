@@ -111,6 +111,50 @@ class CommonUserSerializer(EmailAdminOnlyMixin, UsernameAdminOnlyMixin, CommonMo
     Restricts email and username changes to admins via dedicated mixins.
     """
 
+    def create(self, validated_data):
+        # Peek rather than pop: subclasses (e.g. downstream User serializers) may
+        # read validated_data['password'] themselves after calling super().create(),
+        # so the dict they passed in must come back unmodified.
+        password_submitted = 'password' in validated_data
+        password = validated_data.get('password')
+        instance = super().create({key: value for key, value in validated_data.items() if key != 'password'})
+        if password_submitted:
+            self._apply_password(instance, password)
+        return instance
+
+    def update(self, instance, validated_data):
+        # Peek rather than pop (see create() above).
+        password_submitted = 'password' in validated_data
+        password = validated_data.get('password')
+        instance = super().update(instance, {key: value for key, value in validated_data.items() if key != 'password'})
+        if password_submitted:
+            self._apply_password(instance, password)
+        return instance
+
+    @staticmethod
+    def _apply_password(instance, password):
+        # An omitted password key is handled by the caller (nothing to apply here).
+        # A resubmission of the masked placeholder (e.g. a downstream consumer that
+        # lists 'password' in encrypted_fields, like the AAP Gateway, shows this
+        # instead of the real hash) means unchanged -- same convention
+        # AbstractCommonModelSerializer.update() uses for every other masked field.
+        if password == ENCRYPTED_STRING:
+            return
+        # A submitted-but-blank/whitespace password is an explicit request to disable
+        # local login, distinct from omitting the field entirely. No-op if login is
+        # already disabled, to avoid a wasted write on every repeat resubmission.
+        if not password or not password.strip():
+            if instance.has_usable_password():
+                instance.set_unusable_password()
+                instance.save(update_fields=['password'])
+            return
+        # If the submitted value matches the current hash, it's an unmodified
+        # resubmission (e.g. a client fetching and PUTting back the full object)
+        # rather than a real password change -- hashing it again would corrupt login.
+        if password != instance.password:
+            instance.set_password(password)
+            instance.save(update_fields=['password'])
+
     def validate(self, data):
         if models.get_system_user() is None:
             return data

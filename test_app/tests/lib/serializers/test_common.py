@@ -1,6 +1,6 @@
 import pytest
 from crum import impersonate
-from django.test import override_settings
+from django.test import RequestFactory, override_settings
 from rest_framework.serializers import ValidationError
 
 from ansible_base.authentication.models import AuthenticatorMap
@@ -192,3 +192,139 @@ def test_named_common_model_serializer_has_named_common_model_fields():
     serialized = serializer.to_representation(instance)
     for field in ('id', 'url', 'related', 'summary_fields', 'created', 'created_by', 'modified', 'modified_by', 'name'):
         assert field in serialized, f'{field} not found in serialized data'
+
+
+def _make_request():
+    request = RequestFactory().patch('/api/v1/users/')
+    request.query_params = request.GET
+    return request
+
+
+@pytest.mark.django_db
+def test_user_serializer_hashes_password_on_create():
+    serializer = UserSerializer(data={'username': 'newbie', 'password': 'NewSecurePass1!'}, context={'request': _make_request()})
+    assert serializer.is_valid(raise_exception=True)
+    instance = serializer.save()
+    assert instance.password != 'NewSecurePass1!'
+    assert instance.check_password('NewSecurePass1!')
+
+
+@pytest.mark.django_db
+def test_user_serializer_hashes_password_on_update(user):
+    original_hash = user.password
+    serializer = UserSerializer(user, data={'password': 'NewSecurePass1!'}, partial=True, context={'request': _make_request()})
+    assert serializer.is_valid(raise_exception=True)
+    instance = serializer.save()
+    assert instance.password != 'NewSecurePass1!'
+    assert instance.password != original_hash
+    assert instance.check_password('NewSecurePass1!')
+
+
+@pytest.mark.django_db
+def test_user_serializer_omitted_password_update_is_a_no_op(user):
+    """Omitting 'password' entirely from the payload must leave it untouched."""
+    original_hash = user.password
+    serializer = UserSerializer()
+    instance = serializer.update(user, {'first_name': 'Updated'})
+    assert instance.password == original_hash
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('blank_password', ['', ' ', '\t'])
+def test_user_serializer_blank_password_update_disables_login(user, blank_password):
+    """Exercises CommonUserSerializer.update() directly (bypassing field-level
+    validation) since UserSerializer's own password field does not allow_blank
+    -- downstream consumers that configure allow_blank=True still rely on this.
+    A *submitted* blank/whitespace password is a distinct, explicit request to
+    disable local login (matching downstream consumers like the AAP Gateway),
+    not the same as omitting the field."""
+    assert user.has_usable_password()
+    serializer = UserSerializer()
+    instance = serializer.update(user, {'password': blank_password})
+    assert instance.has_usable_password() is False
+
+
+@pytest.mark.django_db
+def test_user_serializer_blank_password_update_is_a_no_op_write_when_already_disabled(user):
+    """Resubmitting a blank/disabled password on an account that already has no
+    usable password must not perform a redundant set_unusable_password()+save()
+    on every repeat resubmission."""
+    user.set_unusable_password()
+    user.save(update_fields=['password'])
+    disabled_hash = user.password
+
+    serializer = UserSerializer()
+    instance = serializer.update(user, {'password': ''})
+
+    assert instance.has_usable_password() is False
+    # The underlying unusable-password marker must be untouched (set_unusable_password()
+    # generates a new random marker each call, so an unchanged value proves no write happened).
+    assert instance.password == disabled_hash
+
+
+@pytest.mark.django_db
+def test_user_serializer_resubmitting_masked_placeholder_does_not_rehash_password(user):
+    """Downstream consumers (e.g. the AAP Gateway) list 'password' in their User
+    model's encrypted_fields, so AbstractCommonModelSerializer.to_representation()
+    shows ENCRYPTED_STRING ("$encrypted$") instead of the real hash. A client that
+    fetches that representation and PATCHes/PUTs it back unmodified resubmits that
+    literal placeholder -- it must never be hashed as a new real password, or the
+    user is locked out of their real one."""
+    original_hash = user.password
+    assert user.check_password('password')
+
+    serializer = UserSerializer()
+    instance = serializer.update(user, {'password': ENCRYPTED_STRING})
+
+    assert instance.password == original_hash
+    assert instance.check_password('password')
+    assert not instance.check_password(ENCRYPTED_STRING)
+
+
+@pytest.mark.django_db
+def test_user_serializer_resubmitting_representation_does_not_rehash_password(user):
+    """A client that fetches the representation and PATCHes it back unmodified
+    must not corrupt the user's password: the resubmitted value equals the
+    current hash, so update() must treat it as unchanged rather than hashing
+    the hash itself as a new plaintext password.
+    """
+    original_hash = user.password
+    serializer = UserSerializer(user)
+    serialized = serializer.to_representation(user)
+
+    update_serializer = UserSerializer(user, data=serialized, partial=True, context={'request': _make_request()})
+    assert update_serializer.is_valid(raise_exception=True)
+    instance = update_serializer.save()
+    assert instance.password == original_hash
+
+
+class _DownstreamUserSerializer(UserSerializer):
+    """Mirrors how a real downstream consumer (e.g. the AAP Gateway) subclasses
+    CommonUserSerializer: it reads validated_data['password'] itself after
+    calling super().update(), and reads ret['password'] itself after calling
+    super().to_representation(). CommonUserSerializer must not consume either
+    key before delegating, or it breaks every subclass built this way."""
+
+    session_reset_seen = False
+
+    def update(self, instance, validated_data):
+        instance = super().update(instance, validated_data)
+        if validated_data.get('password'):
+            self.session_reset_seen = True
+        return instance
+
+    def to_representation(self, obj):
+        ret = super().to_representation(obj)
+        ret['password'] = ret['password']  # would KeyError if the key were missing
+        return ret
+
+
+@pytest.mark.django_db
+def test_downstream_subclass_can_still_read_password_after_super_calls(user):
+    serializer = _DownstreamUserSerializer(user, data={'password': 'NewSecurePass1!'}, partial=True, context={'request': _make_request()})
+    assert serializer.is_valid(raise_exception=True)
+    instance = serializer.save()
+
+    assert instance.check_password('NewSecurePass1!')
+    assert serializer.session_reset_seen is True
+    assert 'password' in serializer.to_representation(instance)
