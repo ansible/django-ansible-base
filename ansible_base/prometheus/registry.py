@@ -8,20 +8,31 @@ instead of raising ValueError from prometheus_client's global REGISTRY.
 Pass ``registry`` explicitly to opt out of this caching and register into an
 isolated CollectorRegistry — useful for test isolation.
 """
+
+from threading import Lock
 from typing import Sequence
 
-from prometheus_client import REGISTRY as _GLOBAL_REGISTRY
-from prometheus_client import Counter, Gauge, Histogram, Summary
+from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram, Summary
 
-_registry: dict[str, object] = {}
+_registry: dict = {}
+_lock = Lock()
+isolated_registry = CollectorRegistry()
 
 
 def _get_or_create(cls, name: str, documentation: str, labels: Sequence[str], registry=None, **kwargs):
     if registry is not None:
         return cls(name, documentation, labelnames=list(labels), registry=registry, **kwargs)
-    if name not in _registry:
-        _registry[name] = cls(name, documentation, labelnames=list(labels), **kwargs)
-    return _registry[name]
+    definition = (cls, documentation, tuple(labels), kwargs)
+    with _lock:
+        if name in _registry:
+            previous, metric = _registry[name]
+            if previous != definition:
+                raise ValueError(f"Conflicting definitions for metric {name!r}")
+            return metric
+        metric = cls(name, documentation, labelnames=labels, **kwargs)
+        isolated_registry.register(metric)
+        _registry[name] = (definition, metric)
+        return metric
 
 
 def counter(name: str, documentation: str, labels: Sequence[str] = (), *, registry=None) -> Counter:
@@ -43,7 +54,7 @@ def histogram(
     registry=None,
 ) -> Histogram:
     """Get or create a Histogram metric."""
-    return _get_or_create(Histogram, name, documentation, labels, registry=registry, buckets=buckets)
+    return _get_or_create(Histogram, name, documentation, labels, registry=registry, buckets=tuple(buckets))
 
 
 def summary(name: str, documentation: str, labels: Sequence[str] = (), *, registry=None) -> Summary:

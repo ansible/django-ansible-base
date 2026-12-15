@@ -1,5 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
-from prometheus_client import CollectorRegistry
 
 from ansible_base.prometheus.registry import counter, gauge, histogram, summary
 
@@ -8,6 +9,23 @@ def test_counter_returns_same_instance():
     a = counter('test_counter_idempotent_total', 'test')
     b = counter('test_counter_idempotent_total', 'test')
     assert a is b
+
+
+def test_concurrent_registration():
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        metrics = list(workers.map(lambda _: counter('test_parallel_total', 'test'), range(32)))
+    assert all(metric is metrics[0] for metric in metrics)
+
+
+def test_conflicting_definitions():
+    name = 'test_definition_seconds'
+    histogram(name, 'test', labels=['env'], buckets=[1, 2])
+    with pytest.raises(ValueError, match=name):
+        histogram(name, 'test', labels=['env'], buckets=[2, 3])
+    with pytest.raises(ValueError, match=name):
+        histogram(name, 'test', labels=['region'], buckets=[1, 2])
+    with pytest.raises(ValueError, match=name):
+        gauge(name, 'test', labels=['env'])
 
 
 def test_gauge_returns_same_instance():

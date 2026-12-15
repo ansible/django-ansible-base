@@ -32,7 +32,7 @@ MIDDLEWARE = [
 ```
 
 This records `django_http_requests_total` (Counter) and `django_http_request_duration_seconds`
-(Histogram), both labelled by `method`, `view`, and `status_code`.
+(Histogram). Both use `method` and `view` labels; the counter also records `status_code`.
 
 ### 3. Expose the /metrics URL
 
@@ -52,18 +52,18 @@ This registers `/metrics/` by default. Override the path with `ANSIBLE_PROMETHEU
 
 ## Authentication
 
-By default the endpoint requires authentication (`IsAuthenticated`). To allow unauthenticated
+By default only authenticated superusers and platform auditors may scrape. To allow unauthenticated
 scraping (e.g. when Prometheus scrapes without credentials and the endpoint is network-protected):
 
 ```python
 ANSIBLE_PROMETHEUS_ALLOW_ANONYMOUS = True
 ```
 
-To enforce a custom permission policy (e.g. superuser or auditor only, as AWX does):
+To replace the default permission policy (for example, to admit any authenticated user):
 
 ```python
 ANSIBLE_PROMETHEUS_PERMISSION_CLASSES = [
-    'myapp.permissions.IsSuperuserOrAuditor',
+    'rest_framework.permissions.IsAuthenticated',
 ]
 ```
 
@@ -74,9 +74,7 @@ Any [DRF permission class](https://www.django-rest-framework.org/api-guide/permi
 | Accept header | Response format |
 |---|---|
 | `text/plain` (default, used by Prometheus scrapers) | Prometheus text exposition format |
-| `application/json` | Structured JSON — metric family per key, list of samples with `labels`, `value`, `timestamp` |
-
-The browsable DRF API (HTML) is also available when `rest_framework` renders it.
+| `application/json` | AWX format: each family has `help_text`, `type`, and `samples` with `labels` and `value`. Histogram samples also have `sample_type` (`bucket`, `sum`, or `count`). |
 
 ## Query parameters
 
@@ -137,10 +135,10 @@ def login(request):
 | `counter(name, doc, labels)` | `Counter` | Monotonically increasing |
 | `gauge(name, doc, labels)` | `Gauge` | Can go up or down |
 | `histogram(name, doc, labels, buckets)` | `Histogram` | Configurable buckets |
-| `summary(name, doc, labels)` | `Summary` | Quantile estimation |
+| `summary(name, doc, labels)` | `Summary` | Observation count and sum |
 
-All helpers are **idempotent**: calling them twice with the same name returns the existing metric
-instead of raising `ValueError`.
+With the default registry, repeating the same definition returns the existing metric.
+Reusing a name with a different type, documentation, labels, or buckets raises `ValueError`.
 
 ## Bridging external metric sources
 
@@ -174,10 +172,9 @@ def get_cluster_metrics(request) -> bytes:
 |---------|---------|-------------|
 | `ANSIBLE_PROMETHEUS_METRICS_PATH` | `'metrics/'` | URL path for the endpoint |
 | `ANSIBLE_PROMETHEUS_ALLOW_ANONYMOUS` | `False` | Allow unauthenticated access |
-| `ANSIBLE_PROMETHEUS_PERMISSION_CLASSES` | `['rest_framework.permissions.IsAuthenticated']` | DRF permission classes when anonymous is disabled |
+| `ANSIBLE_PROMETHEUS_PERMISSION_CLASSES` | `IsAuthenticated`, then `IsSuperuserOrAuditor` | Ordered list of dotted DRF permission class paths when anonymous access is disabled |
 | `ANSIBLE_PROMETHEUS_EXTRA_SOURCES` | `[]` | Additional metric source callables |
 | `ANSIBLE_PROMETHEUS_USE_ISOLATED_REGISTRY` | `False` | Exclude default process/platform metrics from the output |
-| `ANSIBLE_PROMETHEUS_MULTIPROC_DIR` | `None` | Path to the multiprocess metrics directory (see below) |
 
 ## Isolated registry
 
@@ -189,17 +186,13 @@ exactly what appears in the scrape output.
 ## Multiprocess environments (Gunicorn / uWSGI)
 
 When running with multiple worker processes each worker holds its own counters. The endpoint
-automatically merges them when `PROMETHEUS_MULTIPROC_DIR` is set:
-
-```python
-# settings.py
-ANSIBLE_PROMETHEUS_MULTIPROC_DIR = '/tmp/prometheus_multiproc'
-```
-
-Or set the env var directly before starting workers:
+automatically merges them when `PROMETHEUS_MULTIPROC_DIR` is set in the environment
+before Python imports `prometheus_client`. Provide an empty writable directory shared
+by the workers at the start of each server run:
 
 ```bash
 export PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus_multiproc
+mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
 gunicorn myapp.wsgi
 ```
 

@@ -3,11 +3,12 @@ Prometheus metrics endpoint.
 
 MetricsView is a DRF APIView that:
   - negotiates text/plain (for Prometheus scrapers) and application/json
-  - enforces configurable permissions (default: IsAuthenticated, bypass with
+  - enforces configurable permissions (default: superusers and platform auditors, bypass with
     ANSIBLE_PROMETHEUS_ALLOW_ANONYMOUS = True)
   - aggregates output from the local registry and any ANSIBLE_PROMETHEUS_EXTRA_SOURCES
   - supports ?metric=<name> query-param filtering on the final text output
 """
+
 import logging
 import os
 
@@ -17,6 +18,7 @@ from prometheus_client import REGISTRY, generate_latest
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from .registry import isolated_registry
 from .renderers import PrometheusJSONRenderer, PrometheusTextRenderer
 
 logger = logging.getLogger(__name__)
@@ -33,16 +35,7 @@ def _build_registry():
         return registry
 
     if getattr(settings, 'ANSIBLE_PROMETHEUS_USE_ISOLATED_REGISTRY', False):
-        # Only expose metrics registered via DAB's helpers, not the default
-        # process/platform collectors. Matches AWX's isolated-registry behaviour.
-        from prometheus_client import CollectorRegistry
-
-        from ansible_base.prometheus.registry import _registry as dab_metrics
-
-        registry = CollectorRegistry()
-        for metric in dab_metrics.values():
-            registry.register(metric)
-        return registry
+        return isolated_registry
 
     return REGISTRY
 
@@ -105,7 +98,7 @@ class MetricsView(APIView):
         classes = getattr(
             settings,
             'ANSIBLE_PROMETHEUS_PERMISSION_CLASSES',
-            ['ansible_base.lib.utils.views.permissions.IsSuperuserOrAuditor'],
+            ['rest_framework.permissions.IsAuthenticated', 'ansible_base.lib.utils.views.permissions.IsSuperuserOrAuditor'],
         )
         return [import_string(cls)() for cls in classes]
 

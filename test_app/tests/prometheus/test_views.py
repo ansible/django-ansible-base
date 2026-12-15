@@ -2,11 +2,10 @@
 Tests for MetricsView — content negotiation, auth, filtering, extra sources,
 isolated registry, and multiprocess behaviour.
 """
+
 import json
 
-import pytest
 from prometheus_client import CONTENT_TYPE_LATEST
-
 
 # ---------------------------------------------------------------------------
 # Basic endpoint behaviour
@@ -64,15 +63,13 @@ def test_json_renderer_structure(client):
     # JSON key is 'django_http_requests', not 'django_http_requests_total'.
     family = data.get('django_http_requests')
     assert family is not None, f"Key not found; available keys: {list(data)[:10]}"
-    assert 'help' in family
+    assert 'help_text' in family
     assert 'type' in family
     assert 'samples' in family
     assert isinstance(family['samples'], list)
-    if family['samples']:
-        sample = family['samples'][0]
-        assert 'labels' in sample
-        assert 'value' in sample
-        assert 'timestamp' in sample
+    assert set(family['samples'][0]) == {'labels', 'value'}
+    histogram = data['django_http_request_duration_seconds']
+    assert {sample['sample_type'] for sample in histogram['samples']} == {'sum', 'count', 'bucket'}
 
 
 def test_text_renderer_is_default_when_no_accept_header(client):
@@ -93,8 +90,9 @@ def test_anonymous_access_allowed_when_setting_is_true(client, settings):
 
 def test_anonymous_access_denied_by_default(client, settings):
     settings.ANSIBLE_PROMETHEUS_ALLOW_ANONYMOUS = False
-    response = client.get('/metrics/')
+    response = client.get('/metrics/', HTTP_ACCEPT='application/json')
     assert response.status_code in (401, 403)
+    assert response.json()['detail']
 
 
 def test_superuser_can_access(client, settings, admin_user):
@@ -174,8 +172,9 @@ def test_extra_sources_output_is_appended(client, settings):
     settings.ANSIBLE_PROMETHEUS_EXTRA_SOURCES = [f'{_fake_source.__module__}.{_fake_source.__qualname__}']
 
     # Patch via monkeypatching the import to avoid real dotted-path resolution
-    import ansible_base.prometheus.views as views_module
     from django.utils.module_loading import import_string as real_import_string
+
+    import ansible_base.prometheus.views as views_module
 
     def patched_import_string(path):
         if path == f'{_fake_source.__module__}.{_fake_source.__qualname__}':
@@ -197,8 +196,9 @@ def test_extra_sources_exception_is_swallowed(client, settings, caplog):
     def _bad_source(request):
         raise RuntimeError("boom")
 
-    import ansible_base.prometheus.views as views_module
     from django.utils.module_loading import import_string as real_import_string
+
+    import ansible_base.prometheus.views as views_module
 
     def patched_import_string(path):
         if 'bad_source' in path:

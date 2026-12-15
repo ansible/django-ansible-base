@@ -5,11 +5,10 @@ PrometheusTextRenderer  — passes raw prometheus_client text bytes through unch
 PrometheusJSONRenderer  — converts Prometheus text format to a structured JSON document,
                           matching the format exposed by AWX's PrometheusJSONRenderer.
 """
-import json
 
 from prometheus_client import CONTENT_TYPE_LATEST
 from prometheus_client.parser import text_string_to_metric_families
-from rest_framework.renderers import BaseRenderer
+from rest_framework.renderers import BaseRenderer, JSONRenderer
 
 
 class PrometheusTextRenderer(BaseRenderer):
@@ -29,44 +28,25 @@ class PrometheusTextRenderer(BaseRenderer):
         return str(data).encode(self.charset)
 
 
-class PrometheusJSONRenderer(BaseRenderer):
-    """Return Prometheus metrics as a structured JSON document.
-
-    Each key is a metric family name. The value contains the HELP string,
-    TYPE, and a list of samples (labels, value, timestamp).
-
-    Example::
-
-        {
-          "django_http_requests_total": {
-            "help": "Total HTTP requests received",
-            "type": "counter",
-            "samples": [
-              {"labels": {"method": "GET", "view": "...", "status_code": "200"},
-               "value": 42.0, "timestamp": null}
-            ]
-          }
-        }
-    """
-
-    media_type = 'application/json'
-    format = 'json'
-    charset = 'utf-8'
+class PrometheusJSONRenderer(JSONRenderer):
+    """Render metric families in AWX's JSON format; preserve DRF error responses."""
 
     def render(self, data, accepted_media_type=None, renderer_context=None):
-        text = data.decode(self.charset) if isinstance(data, bytes) else str(data)
+        if not isinstance(data, bytes):
+            return super().render(data, accepted_media_type, renderer_context)
         output = {}
-        for family in text_string_to_metric_families(text):
+        for family in text_string_to_metric_families(data.decode()):
+            samples = []
+            for sample in family.samples:
+                item = {'labels': sample.labels, 'value': sample.value}
+                if family.type == 'histogram':
+                    suffix = sample.name.rsplit('_', 1)[-1]
+                    if suffix in ('bucket', 'sum', 'count'):
+                        item['sample_type'] = suffix
+                samples.append(item)
             output[family.name] = {
-                'help': family.documentation,
+                'help_text': family.documentation,
                 'type': family.type,
-                'samples': [
-                    {
-                        'labels': sample.labels,
-                        'value': sample.value,
-                        'timestamp': sample.timestamp,
-                    }
-                    for sample in family.samples
-                ],
+                'samples': samples,
             }
-        return json.dumps(output).encode(self.charset)
+        return super().render(output, accepted_media_type, renderer_context)

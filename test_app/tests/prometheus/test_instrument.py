@@ -1,8 +1,6 @@
 import logging
-import os
-from unittest.mock import patch
-
-import pytest
+import subprocess
+import sys
 
 from ansible_base.prometheus.instrument import setup_prometheus
 
@@ -22,16 +20,11 @@ def test_setup_no_warning_when_middleware_present(settings, caplog):
     assert not any('PrometheusMiddleware' in r.message for r in caplog.records)
 
 
-def test_setup_sets_multiproc_env_from_settings(settings, monkeypatch, tmp_path):
-    monkeypatch.delenv('PROMETHEUS_MULTIPROC_DIR', raising=False)
-    settings.ANSIBLE_PROMETHEUS_MULTIPROC_DIR = str(tmp_path)
-    setup_prometheus()
-    # env var is set; clean_prometheus_multiproc_env fixture removes it after the test
-    assert os.environ.get('PROMETHEUS_MULTIPROC_DIR') == str(tmp_path)
-
-
-def test_setup_does_not_override_existing_multiproc_env(settings, monkeypatch, tmp_path):
+def test_worker_counter_visible_to_scraper(client, monkeypatch, tmp_path):
     monkeypatch.setenv('PROMETHEUS_MULTIPROC_DIR', str(tmp_path))
-    settings.ANSIBLE_PROMETHEUS_MULTIPROC_DIR = '/new/path'
-    setup_prometheus()
-    assert os.environ['PROMETHEUS_MULTIPROC_DIR'] == str(tmp_path)
+    subprocess.run(
+        [sys.executable, '-c', "from ansible_base.prometheus import counter; counter('worker_jobs_total', 'Jobs').inc(3)"],
+        check=True,
+    )
+    response = client.get('/metrics/')
+    assert b'worker_jobs_total 3.0\n' in response.content
