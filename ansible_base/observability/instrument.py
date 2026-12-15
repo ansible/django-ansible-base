@@ -8,10 +8,13 @@ from opentelemetry._logs import set_logger_provider
 from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
 from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
 from opentelemetry.instrumentation.django import DjangoInstrumentor
-from opentelemetry.instrumentation.grpc import GrpcInstrumentorServer
 from opentelemetry.instrumentation.logging import LoggingInstrumentor
+
+# opentelemetry-sdk 1.46.0 removed LoggingHandler; the instrumentation package
+# provides the replacement.
+from opentelemetry.instrumentation.logging.handler import LoggingHandler
 from opentelemetry.instrumentation.requests import RequestsInstrumentor
-from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs.export import BatchLogRecordProcessor, LogRecordExporter
 from opentelemetry.sdk.resources import SERVICE_NAME, Resource
 from opentelemetry.sdk.trace import TracerProvider
@@ -48,8 +51,9 @@ def _setup_logging(resource: Resource, instrument_non_propagating: bool = True, 
     schedule_delay = getattr(settings, 'ANSIBLE_OBSERVABILITY_BATCH_DELAY_MS', 5000)
     logger_provider.add_log_record_processor(BatchLogRecordProcessor(exporter, schedule_delay_millis=schedule_delay))
 
-    # Integrate with Python's standard logging
-    handler = LoggingHandler(level=logging.NOTSET, logger_provider=logger_provider)
+    # Integrate with Python's standard logging. Keep code attributes enabled to
+    # match the handler previously provided by the OpenTelemetry SDK.
+    handler = LoggingHandler(level=logging.NOTSET, logger_provider=logger_provider, log_code_attributes=True)
     logging.getLogger().addHandler(handler)
 
     if instrument_non_propagating:
@@ -75,6 +79,18 @@ def _instrument_psycopg() -> None:
             logging.getLogger(__name__).warning("psycopg2 nor psycopg found. Failed to instrument psycopg.")
 
 
+def _instrument_grpc_server() -> None:
+    # Only services that run a gRPC server need this, and opentelemetry-instrumentation-grpc may not be installed
+    # by the others (a service without gRPC is the normal case, so this is not a warning).
+    try:
+        from opentelemetry.instrumentation.grpc import GrpcInstrumentorServer
+    except ModuleNotFoundError:
+        logging.getLogger(__name__).info("opentelemetry-instrumentation-grpc not found. gRPC server not instrumented.")
+        return
+
+    GrpcInstrumentorServer().instrument()
+
+
 def setup_observability(
     service_name: Optional[str] = None,
     instrument_non_propagating: bool = True,
@@ -83,7 +99,8 @@ def setup_observability(
 ) -> None:
     """Configure OpenTelemetry tracing and logging for a Django application.
 
-    Instruments Django, psycopg/psycopg2, requests, gRPC, and Python logging.
+    Instruments Django, psycopg/psycopg2, requests, gRPC (when opentelemetry-instrumentation-grpc is installed), and
+    Python logging.
     Intended to be called once at application startup (e.g. AppConfig.ready()).
 
     This function is intentionally NOT idempotent. Both set_tracer_provider() and
@@ -112,5 +129,7 @@ def setup_observability(
     DjangoInstrumentor().instrument(request_hook=request_hook, response_hook=response_hook)
     _instrument_psycopg()
     RequestsInstrumentor().instrument(request_hook=outgoing_request_hook)
-    GrpcInstrumentorServer().instrument()
-    LoggingInstrumentor().instrument()
+    _instrument_grpc_server()
+    # The handler above already covers the root logger, so prevent
+    # LoggingInstrumentor from installing a second one and duplicating records.
+    LoggingInstrumentor().instrument(enable_log_auto_instrumentation=False)

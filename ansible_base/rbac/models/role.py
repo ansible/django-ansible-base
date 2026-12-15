@@ -1,11 +1,13 @@
 import logging
+import operator
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Optional, Type, Union
+from functools import reduce
+from typing import TYPE_CHECKING, Optional, Type
 from uuid import UUID
 
 # Django
 from django.conf import settings
-from django.db import models
+from django.db import connections, models, router, transaction
 from django.db.models import Count
 from django.db.models.functions import Cast
 from django.db.models.query import QuerySet
@@ -17,20 +19,24 @@ from rest_framework.exceptions import ValidationError
 
 # ansible_base lib functions
 from ansible_base.lib.abstract_models.common import CommonModel, ImmutableCommonModel
+from ansible_base.lib.fields import BoundedTextField
+from ansible_base.lib.mssql.bulk import MSSQLSafeManager, MSSQLSafeQuerySet
 
 # ansible_base RBAC logic imports
+from ansible_base.lib.utils.auth import get_organization_model, get_team_model
 from ansible_base.lib.utils.models import is_add_perm
 from ansible_base.rbac.permission_registry import permission_registry
 from ansible_base.rbac.sync import maybe_reverse_sync_assignment
 from ansible_base.rbac.validators import validate_permissions_for_model
 from ansible_base.resource_registry.fields import AnsibleResourceField
 
-from ..remote import RemoteObject, StandInPK
+from ..remote import GenericObject, RemoteObject, StandInPK
 from .content_type import DABContentType
 from .fields import FederatedForeignKey
 
 if TYPE_CHECKING:
     from ansible_base.rbac.prefetch import EvaluationsPrefetch
+
 from .permission import DABPermission
 
 # Conditionally import AuditableModel if activitystream is installed
@@ -74,7 +80,39 @@ class ManagedRoleManager:
             return rd
 
 
-class RoleDefinitionManager(models.Manager):
+class RoleDefinitionQuerySet(MSSQLSafeQuerySet):
+    """RoleDefinition queryset whose delete() routes mssql-safe object-role cleanup.
+
+    QuerySet.delete() bypasses Model.delete(), so without this a queryset
+    deletion would hit the same unique-assignment collision on SQL Server that
+    RoleDefinition.delete() prevents (see that method).
+    """
+
+    def delete(self):
+        # Route through the write alias, like Django's own QuerySet.delete:
+        # without _for_write, self.db resolves to the router's read database.
+        self._for_write = True
+        if connections[self.db].vendor == 'microsoft':
+            from ansible_base.rbac.caching import _merge_delete_results, delete_object_roles
+
+            # Freeze the targets before cleanup: a filter spanning the
+            # object_roles relation stops matching once delete_object_roles has
+            # removed those roles, and super().delete() would then retain the
+            # role definitions while their grants are gone.
+            pks = list(self.values_list('pk', flat=True))
+            with transaction.atomic(using=self.db):
+                cleanup = delete_object_roles(ObjectRole.objects.using(self.db).filter(role_definition_id__in=pks))
+                # _base_manager is a plain Manager, so this stock QuerySet.delete
+                # does not re-enter this override. Fold the cleanup counts in so
+                # the return value reports the same totals as PostgreSQL's collector.
+                return _merge_delete_results(cleanup, self.model._base_manager.using(self.db).filter(pk__in=pks).delete())
+        return super().delete()
+
+
+class RoleDefinitionManager(MSSQLSafeManager):
+    def get_queryset(self):
+        return RoleDefinitionQuerySet(self.model, using=self._db, hints=self._hints)
+
     def contribute_to_class(self, cls: Type[models.Model], name: str) -> None:
         """After Django populates the model for the manager, attach the manager role manager"""
         super().contribute_to_class(cls, name)
@@ -137,11 +175,19 @@ class RoleDefinitionManager(models.Manager):
         if defaults:
             create_kwargs.update(defaults)
 
+        # Codenames alone are not a unique identity: a role cascading a permission to children
+        # can share codenames with a role scoped directly to that child type.
+        target_content_type = create_kwargs.get('content_type')
+        if content_type_id := create_kwargs.get('content_type_id'):
+            target_content_type = DABContentType.objects.get(id=content_type_id)
+
         max_retries = 2
         for attempt in range(max_retries):
             # search by permission set
             target_count = len(permissions)
-            candidates = self.annotate(perm_count=Count('permissions')).filter(perm_count=target_count).prefetch_related('permissions')
+            candidates = (
+                self.annotate(perm_count=Count('permissions')).filter(perm_count=target_count, content_type=target_content_type).prefetch_related('permissions')
+            )
 
             for existing_rd in candidates:
                 existing_set = {perm.codename for perm in existing_rd.permissions.all()}
@@ -191,7 +237,7 @@ class RoleDefinition(CommonModel):
         ordering = ['id']
         verbose_name_plural = _('role_definition')
 
-    name = models.TextField(db_index=True, unique=True, help_text=_("The name of this role."))
+    name = BoundedTextField(db_index=True, unique=True, sql_server_max_length=255, help_text=_("The name of this role."))
     description = models.TextField(blank=True, help_text=_("A description of this role."))
     managed = models.BooleanField(
         default=False, editable=False, help_text=_("Is this role managed by the system (not changeable by the users).")
@@ -217,6 +263,82 @@ class RoleDefinition(CommonModel):
             managed_str = ', managed=True'
         return f'RoleDefinition(pk={self.id}, name={self.name}{managed_str})'
 
+    def delete(self, using=None, keep_parents=False):
+        using = using or router.db_for_write(type(self), instance=self)
+        # One transaction for cleanup and deletion: in autocommit the cleanup
+        # would otherwise commit first, so a failure in the collector would
+        # leave the role definition alive with its grants already gone.
+        with transaction.atomic(using=using):
+            if connections[using].vendor == 'microsoft':
+                # SQL Server cannot defer constraint checks, so the deletion collector
+                # would NULL the nullable assignment.object_role foreign key before
+                # deleting those rows; two object-scoped grants for one actor then
+                # violate the global-assignment unique index. Deleting the object
+                # roles through delete_object_roles first (which removes the
+                # assignments itself) leaves the collector nothing to NULL.
+                from ansible_base.rbac.caching import _merge_delete_results, delete_object_roles
+
+                # Fold the cleanup counts into the collector's, so the return
+                # value reports the same totals as the PostgreSQL collector.
+                cleanup = delete_object_roles(ObjectRole.objects.using(using).filter(role_definition=self))
+            result = super().delete(using=using, keep_parents=keep_parents)
+            if connections[using].vendor == 'microsoft':
+                result = _merge_delete_results(cleanup, result)
+            return result
+
+    # See assignable_scope_q() below for what each of these scopes means.
+    ASSIGNABLE_SCOPE_SYSTEM = 'system'
+    ASSIGNABLE_SCOPE_ORGANIZATION = 'organization'
+    ASSIGNABLE_SCOPE_TEAM = 'team'
+    ASSIGNABLE_SCOPES = (ASSIGNABLE_SCOPE_SYSTEM, ASSIGNABLE_SCOPE_ORGANIZATION, ASSIGNABLE_SCOPE_TEAM)
+
+    @classmethod
+    def assignable_scope_q(cls, scopes: Iterable[str]) -> models.Q:
+        """A Q object matching every RoleDefinition whose scope is one of `scopes`.
+
+        A role's scope is 'system' if it has no content type, or 'organization'/
+        'team' if its content type is (a subclass of) the organization/team
+        model; anything else is resource-scoped and excluded. Raises ValueError
+        if `scopes` contains a value not in ASSIGNABLE_SCOPES. An empty `scopes`
+        matches no roles.
+        """
+        scopes = set(scopes)
+        if unknown := scopes - set(cls.ASSIGNABLE_SCOPES):
+            raise ValueError(f"Unknown scope(s): {', '.join(sorted(unknown))}. Valid scopes are: {', '.join(cls.ASSIGNABLE_SCOPES)}")
+
+        conditions = []
+        if cls.ASSIGNABLE_SCOPE_SYSTEM in scopes:
+            conditions.append(models.Q(content_type__isnull=True))
+
+        wanted_models = []
+        if cls.ASSIGNABLE_SCOPE_ORGANIZATION in scopes:
+            wanted_models.append(get_organization_model())
+        if cls.ASSIGNABLE_SCOPE_TEAM in scopes:
+            wanted_models.append(get_team_model())
+        wanted_models = tuple(wanted_models)
+        if wanted_models:
+            candidate_models = [model for model in permission_registry.all_registered_models if issubclass(model, wanted_models)]
+            eligible_ct_ids = [ct.id for ct in DABContentType.objects.get_for_models(*candidate_models).values()]
+            conditions.append(models.Q(content_type_id__in=eligible_ct_ids))
+
+        if not conditions:
+            return models.Q(pk__in=[])
+        return reduce(operator.or_, conditions)
+
+    @staticmethod
+    def _grant_with_retry(grant, model, description):
+        """Run grant() and return its assignment, retrying once if it returns None.
+
+        grant() returns the new row, or the pre-existing one it fetches after a no-op insert.
+        It returns None only when that pre-existing row was removed concurrently between the
+        insert and the fetch; granting again then creates it. A second None means it keeps
+        being removed, which is raised as model.DoesNotExist.
+        """
+        assignment = grant() or grant()
+        if assignment is None:
+            raise model.DoesNotExist(f'{description} was removed concurrently while granting it')
+        return assignment
+
     def give_global_permission(self, actor):
         return self.give_or_remove_global_permission(actor, giving=True)
 
@@ -224,52 +346,83 @@ class RoleDefinition(CommonModel):
         return self.give_or_remove_global_permission(actor, giving=False)
 
     def give_or_remove_global_permission(self, actor, giving=True):
-        if giving and (self.content_type is not None):
-            raise ValidationError('Role definition content type must be null to assign globally')
+        """Create or remove a global assignment.
 
+        Routes through the shared bulk pipeline as an ordinary triple with a None content
+        object, so global assignments emit the same audit + bulk signals
+        (dab_rbac_assignments_created/_pre_delete) as object assignments, and the enablement/
+        content-type gates (validate_global_assignment) can't be bypassed. See AAP-90170.
+
+        The pipeline clears the singleton-permission cache, so no cache handling is needed here.
+
+        Returns:
+            On grant, the new or pre-existing assignment (the pipeline returns only newly-created
+            rows, so an existing one is fetched). Either way it carries the caller's role
+            definition and actor instances, as the old get_or_create path did. If the existing
+            row is removed concurrently between the no-op insert and the fetch, the grant is
+            retried once.
+            On removal, the removed assignment, or None if there was none.
+        """
+        from ansible_base.rbac.pipeline import bulk_give_permissions, bulk_remove_permissions
+
+        perm = [(self, actor, None)]
         if actor._meta.model_name == 'user':
-            if giving and (not settings.ANSIBLE_BASE_ALLOW_SINGLETON_USER_ROLES):
-                raise ValidationError('Global roles are not enabled for users')
-            kwargs = {'object_role': None, 'user': actor, 'role_definition': self}
             cls = RoleUserAssignment
+            actor_filter = {'user': actor}
+            user_perms, team_perms = perm, []
         elif isinstance(actor, permission_registry.team_model):
-            if not settings.ANSIBLE_BASE_ALLOW_SINGLETON_TEAM_ROLES:
-                raise ValidationError('Global roles are not enabled for teams')
-            kwargs = {'object_role': None, 'team': actor, 'role_definition': self}
             cls = RoleTeamAssignment
+            actor_filter = {'team': actor}
+            user_perms, team_perms = [], perm
         else:
             raise RuntimeError(f'Cannot {giving and "give" or "remove"} permission for {actor}, must be a user or team')
 
         if giving:
-            assignment, _ = cls.objects.get_or_create(**kwargs)
-        else:
-            assignment = cls.objects.filter(**kwargs).first()
-            if assignment:
-                assignment.delete()
 
-        # Clear any cached permissions
-        if actor._meta.model_name == 'user':
-            if hasattr(actor, '_singleton_permissions'):
-                delattr(actor, '_singleton_permissions')
-        else:
-            # when team permissions change, users in memory may be affected by this
-            # but there is no way to know what users, so we use a global flag
-            from ansible_base.rbac.evaluations import bound_singleton_permissions
+            def grant():
+                created = bulk_give_permissions(user_permissions=user_perms, team_permissions=team_perms)
+                if created:
+                    return created[0]
+                return cls.objects.filter(role_definition=self, object_role__isnull=True, **actor_filter).first()
 
-            bound_singleton_permissions._team_clear_signal = True
+            assignment = self._grant_with_retry(grant, cls, f'Global assignment of {self} to {actor}')
+            assignment.role_definition = self
+            for field_name, obj in actor_filter.items():
+                setattr(assignment, field_name, obj)
+        else:
+            removed = bulk_remove_permissions(user_permissions=user_perms, team_permissions=team_perms)
+            assignment = removed[0] if removed else None
 
         return assignment
 
     def give_permission(self, actor, content_object):
-        from ansible_base.rbac.pipeline import bulk_give_permissions
+        """Give actor this role on content_object and return the assignment.
+
+        Returns the existing assignment if there already was one. The bulk pipeline returns
+        only the rows it inserted (INSERT ... ON CONFLICT DO NOTHING reports nothing about the
+        rows it skips), so the existing one is fetched here; this path is a single row, so the
+        lookup that does not scale in bulk is fine. If that row is removed concurrently between
+        the no-op insert and the fetch, the grant is retried once. content_type/object_id are
+        resolved the same way the pipeline stores them: object_id is a normalized string, so a
+        raw non-integer pk (e.g. a UUID) would not match.
+        """
+        from ansible_base.rbac.pipeline import _resolve_content_object, bulk_give_permissions
 
         is_user = actor._meta.model_name == 'user'
         perm = [(self, actor, content_object)]
-        assignments = bulk_give_permissions(
-            user_permissions=perm if is_user else [],
-            team_permissions=[] if is_user else perm,
-        )
-        return assignments[0]
+        if is_user:
+            model, user_perms, team_perms, actor_filter = RoleUserAssignment, perm, [], {'user': actor}
+        else:
+            model, user_perms, team_perms, actor_filter = RoleTeamAssignment, [], perm, {'team': actor}
+
+        def grant():
+            assignments = bulk_give_permissions(user_permissions=user_perms, team_permissions=team_perms)
+            if assignments:
+                return assignments[0]
+            content_type, object_id, _ = _resolve_content_object(content_object)
+            return model.objects.filter(role_definition=self, content_type=content_type, object_id=object_id, **actor_filter).first()
+
+        return self._grant_with_retry(grant, model, f'Assignment of {self} to {actor} on {content_object}')
 
     def remove_permission(self, actor, content_object):
         from ansible_base.rbac.pipeline import bulk_remove_permissions
@@ -334,6 +487,9 @@ class RoleDefinition(CommonModel):
 class ObjectRoleFields(models.Model):
     "Fields for core functionality of object-roles"
 
+    # bulk_create/bulk_update transparently safe for SQL Server on every backend
+    objects = MSSQLSafeManager()
+
     class Meta:
         abstract = True
 
@@ -343,7 +499,7 @@ class ObjectRoleFields(models.Model):
         on_delete=models.CASCADE,
         help_text=_("The content type of the subject of permission assignments. Duplicated from related RoleDefinition."),
     )
-    object_id = models.TextField(null=False, help_text=_("The database primary key of the subject of permission assignments."))
+    object_id = BoundedTextField(null=False, sql_server_max_length=64, help_text=_("The database primary key of the subject of permission assignments."))
     content_object = FederatedForeignKey('content_type', 'object_id')
 
     @classmethod
@@ -352,7 +508,7 @@ class ObjectRoleFields(models.Model):
         # NOTE: type casting is necessary in postgres but not sqlite3
         object_id_field = cls._meta.get_field('object_id')
         permission_qs = eval_cls.objects.filter(
-            **eval_cls._actor_role_filter(user),
+            role_id__in=eval_cls.actor_role_ids(user),
             content_type_id=models.OuterRef('content_type_id'),
         )
         # alias() keeps the Cast in WHERE only (not SELECT), enabling a semi-join point lookup
@@ -407,11 +563,16 @@ class AssignmentBase(ImmutableCommonModel, ObjectRoleFields, _AuditableBase):
     object_id = models.TextField(
         null=True, blank=True, help_text=_('The primary key of the object this assignment applies to; null value indicates system-wide assignment.')
     )
+    object_ansible_id = models.UUIDField(
+        null=True,
+        blank=True,
+        help_text=_('Cached ansible_id of the resource this assignment applies to.'),
+    )
     content_type = models.ForeignKey(DABContentType, on_delete=models.CASCADE, null=True, help_text=_("The content type this applies to."))
 
     # object_role is internal, and not shown in serializer
     # content_type does not have a link, and ResourceType will be used in lieu sometime
-    ignore_relations = ['content_type', 'object_role', 'resource']
+    ignore_relations = ['content_type', 'object_role']
 
     class Meta:
         app_label = 'dab_rbac'
@@ -493,6 +654,36 @@ class RoleTeamAssignment(AssignmentBase):
         return self.team
 
 
+class ObjectRoleQuerySet(MSSQLSafeQuerySet):
+    """ObjectRole queryset whose delete() routes mssql-safe assignment cleanup.
+
+    QuerySet.delete() bypasses Model.delete(), and deleting object roles
+    through Django's collector NULLs the nullable assignment.object_role
+    foreign key before the delete — the collision delete_object_roles exists
+    to prevent (see that function). Only ObjectRole gets this override: the
+    assignment models share ObjectRoleFields but must keep the plain manager,
+    because delete_object_roles interprets its queryset as object roles.
+    """
+
+    def delete(self):
+        # Route through the write alias, like Django's own QuerySet.delete:
+        # without _for_write, self.db resolves to the router's read database.
+        self._for_write = True
+        if connections[self.db].vendor == 'microsoft':
+            from ansible_base.rbac.caching import delete_object_roles
+
+            # delete_object_roles evaluates this queryset up front and deletes
+            # by fixed ids, so relation-based filters cannot go stale mid-delete.
+            with transaction.atomic(using=self.db):
+                return delete_object_roles(self)
+        return super().delete()
+
+
+class ObjectRoleManager(MSSQLSafeManager):
+    def get_queryset(self):
+        return ObjectRoleQuerySet(self.model, using=self._db, hints=self._hints)
+
+
 class ObjectRole(ObjectRoleFields):
     """
     This is the successor to the Role model in the old AWX RBAC system
@@ -503,6 +694,8 @@ class ObjectRole(ObjectRoleFields):
     After this is created, users and teams can be added to gives those
     permissions to that user or team, for that content_object
     """
+
+    objects = ObjectRoleManager()
 
     class Meta:
         app_label = 'dab_rbac'
@@ -532,7 +725,7 @@ class ObjectRole(ObjectRoleFields):
         help_text=_("Teams or groups who have access to the permissions defined by this object role."),
     )
     # Only for remote models
-    parent_reference = models.TextField(blank=True, db_index=True, help_text=_("The ansible_id or object_id of the parent resource."))
+    parent_reference = BoundedTextField(blank=True, db_index=True, sql_server_max_length=64, help_text=_("The ansible_id or object_id of the parent resource."))
     # COMPUTED DATA
     provides_teams = models.ManyToManyField(
         settings.ANSIBLE_BASE_TEAM_MODEL,
@@ -593,12 +786,57 @@ class ObjectRole(ObjectRoleFields):
                     eval_ct = permission.content_type_id
                     break
             else:
-                logger.warning(f'{self.role_definition} listed {permission.codename} but model is not a child, ignoring')
+                logger.warning(
+                    'Role definition id=%s listed %s but model is not a child, ignoring',
+                    self.role_definition_id,
+                    permission.codename,
+                )
                 return (None, None, None)
 
         return (eval_ct, child_model, filter_path)
 
-    def expected_direct_permissions(self, types_prefetch, object_pk=None, object_ct_id=None) -> set[tuple[str, int, Union[int, UUID]]]:
+    def _native_object_id(self, role_content_type) -> int | UUID:
+        """ObjectRole.object_id is stored as text; return it as the model's own pk type."""
+        if role_content_type.is_remote:
+            return StandInPK(role_content_type).to_python(self.object_id)
+        return role_content_type.model_class()._meta.pk.to_python(self.object_id)
+
+    def _grants_on_own_object(self, permission) -> bool:
+        """Whether this permission is cached as an evaluation on the role's own object."""
+        if permission.content_type_id == self.content_type_id:
+            return True
+        return is_add_perm(permission.codename) or settings.ANSIBLE_BASE_CACHE_PARENT_PERMISSIONS
+
+    @staticmethod
+    def _child_ids(permission, eval_ct, child_model, filter_path, object_id, types_prefetch, look_ahead, child_ids_cache=None) -> list:
+        """Load child IDs, reusing the batch cache when available."""
+        if child_ids_cache is not None:
+            cache_key = (child_model, filter_path)
+            cached_children = child_ids_cache.get(cache_key)
+            if cached_children is not None and str(object_id) in cached_children:
+                return list(cached_children[str(object_id)])
+
+        permission_model = types_prefetch.get_content_type(permission.content_type_id).model_class()
+        if issubclass(permission_model, RemoteObject):
+            qs = ObjectRole.objects.filter(parent_reference=object_id, content_type=eval_ct)
+            if look_ahead:
+                qs = qs.filter(object_id=str(look_ahead.pk))
+            return list(qs.values_list(Cast('object_id', output_field=permission_model._meta.pk.django_field()), flat=True).distinct())
+        qs = child_model.objects.filter(**{filter_path: object_id})
+        if look_ahead:
+            qs = qs.filter(pk=look_ahead.pk)
+        return list(qs.values_list('pk', flat=True))
+
+    def _child_evaluations(self, permission, role_content_type, object_id, types_prefetch, look_ahead, cached_id_lists, child_ids_cache=None) -> set:
+        """Return child evaluations, skipping child types outside the look-ahead target."""
+        eval_ct, child_model, filter_path = self.get_child_filters(permission, role_content_type, types_prefetch)
+        if not eval_ct or (look_ahead and eval_ct != look_ahead.content_type_id):
+            return set()
+        if eval_ct not in cached_id_lists:
+            cached_id_lists[eval_ct] = self._child_ids(permission, eval_ct, child_model, filter_path, object_id, types_prefetch, look_ahead, child_ids_cache)
+        return {(permission.codename, eval_ct, child_id) for child_id in cached_id_lists[eval_ct] if not look_ahead or child_id == look_ahead.pk}
+
+    def expected_direct_permissions(self, types_prefetch, look_ahead: GenericObject | None = None, child_ids_cache=None) -> set[tuple[str, int, int | UUID]]:
         """The expected permissions that holding this ObjectRole confers to the holder
 
         This is given in the form of tuples, which represent RoleEvaluation entries.
@@ -606,70 +844,26 @@ class ObjectRole(ObjectRoleFields):
 
         In the case of remote objects, this list may not be comprehensive
 
-        When object_pk and object_ct_id identify a look-ahead object, child
-        content types that don't match are skipped entirely and matching id
-        lists are narrowed to the single pk, avoiding large querysets.
+        With a look_ahead object, child content types that don't match it are
+        skipped entirely and matching id lists are narrowed to its single pk,
+        avoiding large querysets. Evaluations on the role's own object are only
+        included when that object is the look-ahead object; otherwise a role like
+        "JobTemplate Execute on JT 42", reached through a team, would contribute
+        evaluations for JT 42 while JT 43 is being computed.
         """
-        if (object_pk is None) != (object_ct_id is None):
-            raise ValueError('object_pk and object_ct_id must both be provided or both be None')
+        role_content_type = types_prefetch.get_content_type(self.content_type_id)
+        object_id = self._native_object_id(role_content_type)
+        own_object_is_target = not look_ahead or (self.content_type_id == look_ahead.content_type_id and object_id == look_ahead.pk)
+
         expected_evaluations = set()
         cached_id_lists = {}
-        role_content_type = types_prefetch.get_content_type(self.content_type_id)
-        role_model = role_content_type.model_class()
-        if role_content_type.is_remote:
-            pk_field = StandInPK(role_content_type)  # remote, mock, field
-            object_id = pk_field.to_python(self.object_id)
-        else:
-            # ObjectRole.object_id is stored as text, we convert it to the model pk native type
-            object_id = role_model._meta.pk.to_python(self.object_id)
-        # When filtering to a look-ahead object, skip evaluations for the role's
-        # own content type (e.g. organization) if it doesn't match the target.
-        skip_role_ct = object_ct_id is not None and self.content_type_id != object_ct_id
-
         for permission in types_prefetch.permissions_for_object_role(self):
-
-            # direct object permission
-            if permission.content_type_id == self.content_type_id:
-                if not skip_role_ct:
-                    expected_evaluations.add((permission.codename, self.content_type_id, object_id))
-                continue
-
-            # Add evaluation for the parent object, usually only for add permission
-            if not skip_role_ct and (is_add_perm(permission.codename) or settings.ANSIBLE_BASE_CACHE_PARENT_PERMISSIONS):
+            if own_object_is_target and self._grants_on_own_object(permission):
                 expected_evaluations.add((permission.codename, self.content_type_id, object_id))
-
-            # Add evaluations for child objects, where this role gives permission to child objects
-            eval_ct, child_model, filter_path = self.get_child_filters(permission, role_content_type, types_prefetch)
-            if not eval_ct:
-                continue
-
-            # Skip child types that don't match the look-ahead object
-            if object_ct_id is not None and eval_ct != object_ct_id:
-                continue
-
-            # fetching child objects of an organization is very performance sensitive
-            # for multiple permissions of same type, make sure to only do query once
-            id_list = []
-            if eval_ct in cached_id_lists:
-                id_list = cached_id_lists[eval_ct]
-            else:
-                permission_content_type = types_prefetch.get_content_type(permission.content_type_id)
-                permission_model = permission_content_type.model_class()
-                if issubclass(permission_model, RemoteObject):
-                    # Build id_list from ObjectRole objects if it is remote object
-                    id_list = (
-                        ObjectRole.objects.filter(parent_reference=object_id, content_type=eval_ct)
-                        .values_list(Cast('object_id', output_field=permission_model._meta.pk.django_field()), flat=True)
-                        .distinct()
-                    )
-                else:
-                    id_list = child_model.objects.filter(**{filter_path: object_id}).values_list('pk', flat=True)
-                cached_id_lists[eval_ct] = list(id_list)
-
-            for id in id_list:
-                if object_pk is not None and id != object_pk:
-                    continue
-                expected_evaluations.add((permission.codename, eval_ct, id))
+            if permission.content_type_id != self.content_type_id:
+                expected_evaluations |= self._child_evaluations(
+                    permission, role_content_type, object_id, types_prefetch, look_ahead, cached_id_lists, child_ids_cache
+                )
         return expected_evaluations
 
     @staticmethod
@@ -682,70 +876,96 @@ class ObjectRole(ObjectRoleFields):
         else:
             logger.debug(msg, label, count, role_pk)
 
-    def _load_existing_partials(
-        self,
-        object_pk: Optional[Union[int, UUID]],
-        object_ct_id: Optional[int],
-        evaluations_prefetch: Optional['EvaluationsPrefetch'],
-    ) -> dict[tuple[str, int, Union[int, UUID]], int]:
+    def _load_existing_partials(self, evaluations_prefetch: 'EvaluationsPrefetch | None') -> dict[tuple[str, int, int | UUID], int]:
+        """Return the RoleEvaluation rows this role currently has, from both evaluation tables.
+
+        Each key is a (codename, content_type_id, object_id) tuple and its value is the id of
+        that row, which needed_cache_updates uses to delete it if it is no longer expected.
+        """
         existing_partials = {}
 
-        if object_pk is not None and object_ct_id is not None:
-            # Look-ahead: query only the table matching the pk type, filtered
-            # to the single target object.
-            partial_filter = {'object_id': object_pk, 'content_type_id': object_ct_id}
-            source = self.permission_partials_uuid if isinstance(object_pk, UUID) else self.permission_partials
-            for eval_id, codename, content_type_id, object_id in source.filter(**partial_filter).values_list('id', 'codename', 'content_type_id', 'object_id'):
-                existing_partials[(codename, content_type_id, object_id)] = eval_id
-            self._log_partials_count(len(existing_partials), f'existing evaluation (object_pk={object_pk})', self.pk)
-        elif evaluations_prefetch is not None:
+        if evaluations_prefetch is not None:
             existing_partials.update(evaluations_prefetch.get_partials(self.pk))
             existing_partials.update(evaluations_prefetch.get_partials_uuid(self.pk))
-            self._log_partials_count(len(existing_partials), 'existing evaluation (full)', self.pk)
         else:
             for source in (self.permission_partials, self.permission_partials_uuid):
                 for eval_id, codename, content_type_id, object_id in source.values_list('id', 'codename', 'content_type_id', 'object_id'):
                     existing_partials[(codename, content_type_id, object_id)] = eval_id
-            self._log_partials_count(len(existing_partials), 'existing evaluation (full)', self.pk)
+        self._log_partials_count(len(existing_partials), 'existing evaluation', self.pk)
 
         return existing_partials
 
-    def needed_cache_updates(self, types_prefetch=None, evaluations_prefetch=None, object_pk=None, object_ct_id=None):
+    def _team_role_evaluations(self, types_prefetch, child_ids_cache=None, seen_role_ids=None):
+        """Return the evaluations this role grants through the teams it provides membership to.
+
+        Holding this role makes the actor a member of the teams in provides_teams, so the actor
+        inherits every role those teams hold. The result is the union of the expected direct
+        permissions of those team-held roles, as (codename, content_type_id, object_id) tuples.
+        """
+        if seen_role_ids is None:
+            seen_role_ids = set()
+        if self.pk in seen_role_ids:
+            return set()
+        seen_role_ids = seen_role_ids | {self.pk}
+
+        expected_evaluations = set()
+        team_roles = ObjectRole.objects.filter(teams__in=self.provides_teams.all()).distinct()
+        for team_role in team_roles:
+            if team_role.pk in seen_role_ids:
+                continue
+            team_role_expected = team_role.expected_direct_permissions(
+                types_prefetch,
+                child_ids_cache=child_ids_cache,
+            )
+            expected_evaluations.update(team_role_expected)
+        return expected_evaluations
+
+    def needed_cache_updates(
+        self,
+        types_prefetch=None,
+        evaluations_prefetch=None,
+        child_ids_cache=None,
+    ) -> tuple[set[tuple[int, type]], list['RoleEvaluation']]:
         """Return (to_delete, to_add) changes needed in the RoleEvaluation table
-        to make cached object-role permissions accurate for this role.
+        to make cached object-role permissions accurate for this role,
+        across all objects this role grants permissions to.
 
-        When object_pk and object_ct_id are provided, the scope is narrowed to
-        a single look-ahead object. In the RBAC inheritance system, signals
-        can start from a resource and crawl up the inheritance tree to
-        find ancestor roles (e.g. organization roles that grant permissions to
-        child inventories). The look-ahead object is that originating resource,
-        and filtering to it avoids loading the full set of cached evaluations
-        for roles that may span thousands of child objects.
+        to_delete: a set of (evaluation_id, object_id type) pairs, where the type, int or UUID,
+        says whether the row is in RoleEvaluation or RoleEvaluationUUID.
 
-        Without object_pk/object_ct_id, a full recompute is performed for all
-        objects this role grants permissions to.
+        to_add: a list of unsaved RoleEvaluation instances, one per missing
+        (codename, content_type_id, object_id); EvaluationUpdates sorts them into the right table.
 
         evaluations_prefetch: an EvaluationsPrefetch instance with batch-loaded
         evaluation data for this role's chunk, avoiding per-role queries.
+
+        A just-created object is recomputed by recompute_role_evaluations_for_created
+        instead, which narrows the work to that one object.
         """
-        if (object_pk is None) != (object_ct_id is None):
-            raise ValueError('object_pk and object_ct_id must both be provided or both be None')
 
         if types_prefetch is None:
             from ansible_base.rbac.prefetch import TypesPrefetch
 
             types_prefetch = TypesPrefetch.from_db()
 
-        existing_partials = self._load_existing_partials(object_pk, object_ct_id, evaluations_prefetch)
-        expected_evaluations = self.expected_direct_permissions(types_prefetch, object_pk=object_pk, object_ct_id=object_ct_id)
+        existing_partials = self._load_existing_partials(evaluations_prefetch)
+        expected_evaluations = self.expected_direct_permissions(types_prefetch, child_ids_cache=child_ids_cache)
 
         if evaluations_prefetch is not None:
             for team_role in evaluations_prefetch.get_team_roles(self.pk):
-                expected_evaluations.update(team_role.expected_direct_permissions(types_prefetch, object_pk=object_pk, object_ct_id=object_ct_id))
+                expected_evaluations.update(
+                    team_role.expected_direct_permissions(
+                        types_prefetch,
+                        child_ids_cache=child_ids_cache,
+                    )
+                )
         else:
-            for team in self.provides_teams.all():
-                for team_role in team.has_roles.all():
-                    expected_evaluations.update(team_role.expected_direct_permissions(types_prefetch, object_pk=object_pk, object_ct_id=object_ct_id))
+            expected_evaluations.update(
+                self._team_role_evaluations(
+                    types_prefetch,
+                    child_ids_cache=child_ids_cache,
+                )
+            )
 
         self._log_partials_count(len(expected_evaluations), 'expected evaluation', self.pk)
 
@@ -773,6 +993,9 @@ class RoleEvaluationMeta:
 
 # COMPUTED DATA
 class RoleEvaluationFields(models.Model):
+    # bulk_create/bulk_update transparently safe for SQL Server on every backend
+    objects = MSSQLSafeManager()
+
     """
     Cached data that shows what permissions an ObjectRole gives its owners
     example:
@@ -804,23 +1027,29 @@ class RoleEvaluationFields(models.Model):
             raise RuntimeError(f'{self._meta.model_name} model is immutable and only used internally')
         return super().save(*args, **kwargs)
 
-    codename = models.TextField(null=False, help_text=_("The name of the permission, giving the action and the model, from the Django Permission model."))
+    codename = BoundedTextField(
+        null=False, sql_server_max_length=100, help_text=_("The name of the permission, giving the action and the model, from the Django Permission model.")
+    )
     # NOTE: we do not form object_id and content_type into a content_object, following from AWX practice
     # this can be relaxed as we have comparative performance testing to confirm doing so does not affect permissions
     content_type_id = models.PositiveIntegerField(null=False, help_text=_("The related content type id."))
 
     @staticmethod
-    def _actor_role_filter(actor):
-        """Return filter kwargs that skip the objectrole table entirely.
+    def actor_role_ids(actor: models.Model) -> QuerySet:
+        """Return a queryset of ObjectRole PKs the actor is assigned to.
 
-        Uses ``role_id__in`` with a subquery on the assignment table, which
-        avoids JOINing through ``dab_rbac_objectrole``.  Both
-        ``roleevaluation.role_id`` and ``assignment.object_role_id`` reference
-        the same objectrole PK, so the intermediate table is unnecessary.
+        Queries assignment tables directly rather than going through the
+        ``has_roles`` M2M, which would add an unnecessary JOIN through
+        ``dab_rbac_objectrole``.
         """
         if actor._meta.model_name == permission_registry.user_model._meta.model_name:
-            return {'role_id__in': RoleUserAssignment.objects.filter(user_id=actor.id).values('object_role_id')}
-        return {'role_id__in': RoleTeamAssignment.objects.filter(team_id=actor.id).values('object_role_id')}
+            return RoleUserAssignment.objects.filter(user_id=actor.id).values('object_role_id')
+        return RoleTeamAssignment.objects.filter(team_id=actor.id).values('object_role_id')
+
+    @staticmethod
+    def _actor_role_filter(actor):
+        """Deprecated — use ``actor_role_ids`` instead."""
+        return {'role_id__in': RoleEvaluationFields.actor_role_ids(actor)}  # pragma: no cover
 
     @classmethod
     def accessible_ids(cls, model_cls, actor, codename: str, content_types: Optional[Iterable[int]] = None, cast_field=None) -> QuerySet:
@@ -835,12 +1064,11 @@ class RoleEvaluationFields(models.Model):
         """
         # We only have a content_types exception for multiple content types for polymorphic models
         # for normal models you should not need it, but AWX unified_ models need it to get by
-        filter_kwargs = {**cls._actor_role_filter(actor), 'codename': codename}
+        qs = cls.objects.filter(role_id__in=cls.actor_role_ids(actor), codename=codename)
         if content_types:
-            filter_kwargs['content_type_id__in'] = content_types
+            qs = qs.filter(content_type_id__in=content_types)  # pragma: no cover
         else:
-            filter_kwargs['content_type_id'] = DABContentType.objects.get_for_model(model_cls).id
-        qs = cls.objects.filter(**filter_kwargs)
+            qs = qs.filter(content_type_id=DABContentType.objects.get_for_model(model_cls).id)
         if cast_field is None:
             return qs.values_list('object_id').distinct()
         else:
@@ -858,9 +1086,9 @@ class RoleEvaluationFields(models.Model):
         Returns permissions that a user has to obj from object-roles,
         does not consider permissions from user flags or system-wide roles
         """
-        return cls.objects.filter(**cls._actor_role_filter(user), content_type_id=DABContentType.objects.get_for_model(obj).id, object_id=obj.id).values_list(
-            'codename', flat=True
-        )
+        return cls.objects.filter(
+            role_id__in=cls.actor_role_ids(user), content_type_id=DABContentType.objects.get_for_model(obj).id, object_id=obj.id
+        ).values_list('codename', flat=True)
 
     @classmethod
     def has_obj_perm(cls, user, obj, codename) -> bool:
@@ -869,7 +1097,7 @@ class RoleEvaluationFields(models.Model):
         method on permission classes, but it is named differently to avoid unintentionally conflicting
         """
         return cls.objects.filter(
-            **cls._actor_role_filter(user), content_type_id=DABContentType.objects.get_for_model(obj).id, object_id=obj.pk, codename=codename
+            role_id__in=cls.actor_role_ids(user), content_type_id=DABContentType.objects.get_for_model(obj).id, object_id=obj.pk, codename=codename
         ).exists()
 
 

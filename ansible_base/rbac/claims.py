@@ -2,14 +2,19 @@ import hashlib
 import json
 import logging
 from collections import defaultdict
-from typing import Optional, Tuple, Union
+from collections.abc import Collection
+from typing import Any, Optional, Tuple, Union
 
 from django.apps import apps
 from django.conf import settings
-from django.db.models import F, Model, OuterRef, QuerySet
+from django.contrib.contenttypes.models import ContentType
+from django.db import transaction
+from django.db.models import F, Model, QuerySet
 from django.db.utils import IntegrityError
 
-from ansible_base.lib.utils.auth import get_team_model
+from ansible_base.lib.utils.auth import get_organization_model, get_team_model
+from ansible_base.rbac.resource_queries import assignment_resource_annotation
+from ansible_base.resource_registry.models import Resource
 
 from .models.content_type import DABContentType
 from .models.role import RoleDefinition, RoleUserAssignment
@@ -48,14 +53,11 @@ def get_user_object_roles(user: Model) -> QuerySet:
             print(assignment.rd_name, assignment.aid, assignment.resource_name, assignment.content_type_id)
     """
     # Create subqueries for resource data
-    resource_cls = apps.get_model('dab_resource_registry', 'Resource')
-    ansible_id_subquery = resource_cls.objects.filter(object_id=OuterRef('object_id'), content_type=OuterRef('content_type')).values('ansible_id')
-
-    resource_name_subquery = resource_cls.objects.filter(object_id=OuterRef('object_id'), content_type=OuterRef('content_type')).values('name')
+    resource_name_subquery = assignment_resource_annotation('name')
 
     return (
         user.role_assignments.filter(content_type__isnull=False)
-        .annotate(aid=ansible_id_subquery, resource_name=resource_name_subquery, rd_name=F('role_definition__name'))
+        .annotate(aid=F('object_ansible_id'), resource_name=resource_name_subquery, rd_name=F('role_definition__name'))
         .filter(rd_name__in=settings.ANSIBLE_BASE_JWT_MANAGED_ROLES)
     )
 
@@ -148,6 +150,9 @@ def _build_objects_and_roles(
 
     # Single loop: build object_arrays and object_roles
     for assignment in get_user_object_roles(user):
+        if assignment.aid is None:
+            continue
+
         role_name = assignment.rd_name
         ansible_id = str(assignment.aid)
         resource_name = str(assignment.resource_name)
@@ -264,6 +269,54 @@ def get_role_definition(name: str) -> Optional[Model]:
     return None
 
 
+def _recover_resource_by_natural_key(resource_cls, model_cls, name, object_ansible_id, resource_type_name, extra_model_kwargs=None):
+    """Recovery path when create_resource() fails with IntegrityError.
+
+    Looks up the object by natural key, finds or creates the Resource entry,
+    and corrects a stale ansible_id if needed so subsequent calls take the fast path.
+    Returns (None, None) if the natural-key lookup finds nothing.
+    """
+    model_kwargs = {"name": name, **(extra_model_kwargs or {})}
+    existing_obj = model_cls.objects.filter(**model_kwargs).first()
+    if existing_obj is None:
+        return None, None
+    ct = ContentType.objects.get_for_model(existing_obj)
+    resource, created = resource_cls.objects.get_or_create(
+        content_type=ct,
+        object_id=existing_obj.pk,
+        defaults={'name': name, 'ansible_id': object_ansible_id},
+    )
+    if created:
+        logger.warning(f"Created missing resource entry for existing {resource_type_name} '{name}'")
+    elif str(resource.ansible_id) != str(object_ansible_id):
+        old_id = resource.ansible_id
+        resource.ansible_id = object_ansible_id
+        resource.save(update_fields=['ansible_id'])
+        logger.warning(f"Corrected ansible_id for {resource_type_name} '{name}' from {old_id} to {object_ansible_id}")
+    else:
+        logger.info(f"Found existing {resource_type_name} '{name}' by natural key with matching ansible_id")
+    return resource, existing_obj
+
+
+def _create_resource_with_recovery(resource_cls, resource_type_name, name, ansible_id, model_cls, extra_resource_kwargs=None, extra_model_kwargs=None):
+    """Create a resource via create_resource(), recovering via natural key on IntegrityError."""
+    resource_type_cls = apps.get_model('dab_resource_registry', 'ResourceType')
+    resource_kwargs = {"name": name, **(extra_resource_kwargs or {})}
+    try:
+        with transaction.atomic():
+            resource = resource_cls.create_resource(
+                resource_type_cls.objects.get(name=resource_type_name),
+                resource_kwargs,
+                ansible_id=ansible_id,
+            )
+        return resource, resource.content_object
+    except IntegrityError:
+        resource, obj = _recover_resource_by_natural_key(resource_cls, model_cls, name, ansible_id, resource_type_name, extra_model_kwargs=extra_model_kwargs)
+        if resource is None:
+            raise
+        return resource, obj
+
+
 def get_or_create_resource(objects: dict, content_type: str, data: dict) -> Tuple[Optional[Model], Optional[Model]]:
     """
     Gets or creates a resource from a content type and its default data
@@ -272,7 +325,6 @@ def get_or_create_resource(objects: dict, content_type: str, data: dict) -> Tupl
     """
     object_ansible_id = data['ansible_id']
     resource_cls = apps.get_model('dab_resource_registry', 'Resource')
-    resource_type_cls = apps.get_model('dab_resource_registry', 'ResourceType')
     try:
         resource = resource_cls.objects.get(ansible_id=object_ansible_id)
         logger.debug(f"Resource {object_ansible_id} already exists")
@@ -287,96 +339,193 @@ def get_or_create_resource(objects: dict, content_type: str, data: dict) -> Tupl
         organization_data = objects["organization"][org_id]
 
         # Now that we have the org we can build a team
-        org_resource, _ = get_or_create_resource(objects, "organization", organization_data)
+        org_resource, org_obj = get_or_create_resource(objects, "organization", organization_data)
 
-        resource = resource_cls.create_resource(
-            resource_type_cls.objects.get(name="shared.team"),
-            {"name": data["name"], "organization": org_resource.ansible_id},
-            ansible_id=data["ansible_id"],
+        return _create_resource_with_recovery(
+            resource_cls,
+            "shared.team",
+            data["name"],
+            object_ansible_id,
+            get_team_model(),
+            extra_resource_kwargs={"organization": org_resource.ansible_id},
+            extra_model_kwargs={"organization": org_obj},
         )
-
-        return resource, resource.content_object
 
     elif content_type == 'organization':
-        resource = resource_cls.create_resource(
-            resource_type_cls.objects.get(name="shared.organization"),
-            {"name": data["name"]},
-            ansible_id=data["ansible_id"],
+        return _create_resource_with_recovery(
+            resource_cls,
+            "shared.organization",
+            data["name"],
+            object_ansible_id,
+            get_organization_model(),
         )
-
-        return resource, resource.content_object
     else:
         logger.error(f"build_resource_stub does not know how to build an object of type {type}")
         return None, None
 
 
-def save_user_claims(user: Model, objects: dict, object_roles: dict, global_roles: list) -> None:
+def build_resource_cache(resource_ansible_ids_and_content_types: Collection[tuple[str, str]]) -> dict[tuple[str, str], tuple[Resource, Any]]:
     """
-    Apply RBAC permissions from claims data
+    Get a mapping of ansible_id to Resource for the given list of resource_ansible_ids_and_content_types.
+
+    Args:
+        resource_ansible_ids_and_content_types: set of tuples that contain (ansible_id, content_type) pairs
+
+    Returns:
+        A dictionary mapping (ansible_id, content_type) to (Resource instance, content object instance)
+    """
+    resource_cls = apps.get_model('dab_resource_registry', 'Resource')
+    org_cls = get_organization_model()
+    team_cls = get_team_model()
+
+    all_ids = {ansible_id for ansible_id, _ in resource_ansible_ids_and_content_types}
+    org_ids = set()
+    team_ids = set()
+
+    # Separate the ansible_ids by content_type to query organizations and teams separately
+    for ansible_id, content_type in resource_ansible_ids_and_content_types:
+        if content_type == 'organization':
+            org_ids.add(ansible_id)
+        elif content_type == 'team':
+            team_ids.add(ansible_id)
+
+    # Query the database for each resource type
+    resources = {str(resource.ansible_id): resource for resource in resource_cls.objects.filter(ansible_id__in=all_ids)}
+    orgs = {str(org.resource.ansible_id): org for org in org_cls.objects.select_related('resource').filter(resource__ansible_id__in=org_ids)}
+    teams = {str(team.resource.ansible_id): team for team in team_cls.objects.select_related('resource').filter(resource__ansible_id__in=team_ids)}
+
+    # Build a mapping of (ansible_id, content_type) to (Resource, content object) for all found resources
+    # ex: {('uuid1', 'organization'): (Resource, Organization), ('uuid2', 'team'): (Resource, Team)}
+
+    resolved_resources = {}
+    for ansible_id, content_type in resource_ansible_ids_and_content_types:
+        resource = resources.get(ansible_id)
+        obj = None
+        if content_type == 'organization':
+            obj = orgs.get(ansible_id)
+        elif content_type == 'team':
+            obj = teams.get(ansible_id)
+
+        if resource is not None and obj is not None:
+            resolved_resources[(ansible_id, content_type)] = (resource, obj)
+    return resolved_resources
+
+
+def _iter_claim_objects(objects: dict, role_data: dict):
+    if not isinstance(role_data, dict):
+        return
+    content_type = role_data.get("content_type")
+    object_indexes = role_data.get("objects")
+    object_list = objects.get(content_type) if content_type else None
+    if not isinstance(object_indexes, (list, tuple)) or not isinstance(object_list, (list, tuple)):
+        return
+
+    for index in object_indexes:
+        if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(object_list):
+            continue
+        object_data = object_list[index]
+        if isinstance(object_data, dict) and object_data.get("ansible_id"):
+            yield content_type, object_data
+
+
+def parse_ansible_ids_from_claims(
+    objects: dict,
+    object_roles: dict,
+) -> set[tuple[str, Any | None]]:
+    ansible_ids_and_content_type_pairs = set()
+    for role_data in object_roles.values():
+        for content_type, object_data in _iter_claim_objects(objects, role_data):
+            ansible_ids_and_content_type_pairs.add((str(object_data["ansible_id"]), content_type))
+    return ansible_ids_and_content_type_pairs
+
+
+def save_user_claims(user: Model, objects: dict, object_roles: dict, global_roles: list) -> None:
+    """Apply RBAC permissions from claims data.
+
+    1. Resolve every desired grant into a (role_definition, user, content_object) triple.
+       Global roles use a None content object, so they need no separate pass (AAP-90170).
+    2. Grant all desired permissions, global and object, in one bulk_give_permissions call.
+    3. Remove stale managed-role assignments not in the desired set. The user already held
+       is attached to those rows so signal handlers reading assignment.user do not refetch it.
     """
 
     managed_roles = settings.ANSIBLE_BASE_JWT_MANAGED_ROLES
 
-    # Global roles are few (0-2 typically), keep serial
-    global_assignment_pks = set()
+    desired_permissions = []
+
     for system_role_name in global_roles:
         rd = get_role_definition(system_role_name)
         if rd is None:
             logger.error(f"Unable to grant {user.username} system level role {system_role_name} because it does not exist")
             continue
+
         if rd.name not in managed_roles:
             logger.error(f"Unable to grant {user.username} system level role {system_role_name} because it is not a JWT managed role")
             continue
-        assignment = rd.give_global_permission(user)
-        global_assignment_pks.add(assignment.pk)
+        desired_permissions.append((rd, user, None))
         logger.info(f"Granting user {user.username} global role {system_role_name}")
 
-    # Pass 1: resolve resources (may create org/team stubs)
-    desired_permissions = []
+    # Resolve each resource once and reuse it for repeated role references.
+    # The set deduplicates repeated claims before the batched resource queries.
+    managed_object_roles = {role_name: role_data for role_name, role_data in object_roles.items() if role_name in managed_roles}
+    resource_ansible_ids_and_content_types = parse_ansible_ids_from_claims(objects, managed_object_roles)
+    resources_by_ansible_id = build_resource_cache(resource_ansible_ids_and_content_types)
+
+    resolved_resources = {}
+    failed_resource_keys = set()
+
     for object_role_name, role_data in object_roles.items():
         rd = get_role_definition(object_role_name)
         if rd is None:
             logger.error(f"Unable to grant {user.username} object role {object_role_name} because it does not exist")
             continue
+
         if rd.name not in managed_roles:
             logger.error(f"Unable to grant {user.username} object role {object_role_name} because it is not a JWT managed role")
             continue
 
-        object_type = role_data['content_type']
-        for index in role_data['objects']:
-            object_data = objects[object_type][index]
-            try:
-                resource, obj = get_or_create_resource(objects, object_type, object_data)
-            except IntegrityError as e:
-                logger.warning(
-                    f"Got integrity error ({e}) on {object_data}. Skipping {object_type} assignment. "
-                    "Please make sure the sync task is running to prevent this warning in the future."
-                )
+        for object_type, object_data in _iter_claim_objects(objects, role_data):
+            resource_key = (str(object_data["ansible_id"]), object_type)
+            if resource_key in failed_resource_keys:
                 continue
+            if resource_key not in resolved_resources:
+                (resource, content_object) = resources_by_ansible_id.get((str(object_data["ansible_id"]), object_type), (None, None))
+                if resource is not None:
+                    resolved_resources[resource_key] = (resource, content_object)
+                else:
+                    try:
+                        resolved_resources[resource_key] = get_or_create_resource(
+                            objects,
+                            object_type,
+                            object_data,
+                        )
+                    except IntegrityError as e:
+                        failed_resource_keys.add(resource_key)
+                        logger.warning(
+                            f"Got integrity error ({e}) on {object_data}. "
+                            f"Skipping {object_type} assignment. "
+                            "Please make sure the sync task is running to prevent "
+                            "this warning in the future."
+                        )
+                        continue
+
+            resource, obj = resolved_resources[resource_key]
+
             if resource is not None:
                 desired_permissions.append((rd, user, obj))
                 logger.info(f"Granting user {user.username} role {object_role_name} to object {obj.name} with ansible_id {object_data['ansible_id']}")
 
-    # Pass 2: bulk assign all desired permissions
     if desired_permissions:
-        bulk_give_permissions(user_permissions=desired_permissions, fire_signals_on_create=False)
+        bulk_give_permissions(user_permissions=desired_permissions)
 
-    # Pass 3: remove stale assignments not in the desired set
-    desired_keys = {(rd.pk, obj.pk) for rd, _user, obj in desired_permissions}
-    stale_assignments = (
-        RoleUserAssignment.objects.filter(user=user, role_definition__name__in=managed_roles)
-        .exclude(pk__in=global_assignment_pks)
-        .select_related('role_definition')
-    )
-
-    stale_user_assignments = []
-    for assignment in stale_assignments:
-        if (assignment.role_definition_id, assignment.cache_id) not in desired_keys:
-            if not assignment.content_type_id:
-                assignment.role_definition.remove_global_permission(user)
-            else:
-                stale_user_assignments.append(assignment)
-
+    desired_keys = {(rd.pk, obj.pk if obj is not None else None) for rd, _user, obj in desired_permissions}
+    stale_user_assignments = [
+        assignment
+        for assignment in RoleUserAssignment.objects.filter(user=user, role_definition__name__in=managed_roles).select_related('role_definition')
+        if (assignment.role_definition_id, assignment.cache_id) not in desired_keys
+    ]
+    for assignment in stale_user_assignments:
+        assignment.user = user
     if stale_user_assignments:
         logger.info(f"Removing {len(stale_user_assignments)} stale role assignments for user {user.username}")
         remove_assignments(user_assignments=stale_user_assignments)

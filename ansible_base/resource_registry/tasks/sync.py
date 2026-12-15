@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from io import StringIO, TextIOBase
 
+import requests
 from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -30,7 +31,10 @@ from ansible_base.resource_registry.constants import SHARED_USER_RESOURCE_TYPE
 from ansible_base.resource_registry.models import Resource, ResourceType
 from ansible_base.resource_registry.models.service_identifier import service_id
 from ansible_base.resource_registry.registry import get_registry
-from ansible_base.resource_registry.rest_client import ResourceAPIClient, get_resource_server_client
+from ansible_base.resource_registry.rest_client import (
+    ResourceAPIClient,
+    get_resource_server_client,
+)
 
 logger = logging.getLogger('ansible_base.resources_api.tasks.sync')
 
@@ -98,6 +102,7 @@ class RemoteAssignmentResult:
 
     assignments: set[AssignmentTuple] = field(default_factory=set)
     is_complete: bool = False
+    protected_pairs: frozenset[tuple[str, str, str]] = field(default_factory=frozenset)
 
 
 class RemoteAssignmentFetcher:
@@ -113,6 +118,7 @@ class RemoteAssignmentFetcher:
         self.assignments: set[AssignmentTuple] = set()
         self.page_size = page_size if page_size is not None else getattr(settings, 'RESOURCE_SYNC_PAGE_SIZE', DEFAULT_SYNC_PAGE_SIZE)
         self.service_filter = service_filter
+        self._protected_pairs: set[tuple[str, str, str]] = set()
 
     def fetch(self) -> RemoteAssignmentResult:
         """Paginate user then team assignments and return the result.
@@ -122,14 +128,57 @@ class RemoteAssignmentFetcher:
         """
         from ansible_base.rbac.models.role import RoleDefinition
 
-        self.local_role_names: set[str] = set(RoleDefinition.objects.values_list('name', flat=True))
+        # Keep each target content type so object_id fallbacks can be validated
+        # against the target model's actual primary-key type.
+        role_definitions = RoleDefinition.objects.select_related('content_type').filter(name__isnull=False)
+        self.local_role_definitions = {role_definition.name: role_definition for role_definition in role_definitions}
+        self.local_role_names = set(self.local_role_definitions)
 
         users_ok = self._paginate(self.api_client.list_user_assignments, 'user_ansible_id', 'user')
         if not users_ok:
-            return RemoteAssignmentResult(assignments=self.assignments, is_complete=False)
+            return RemoteAssignmentResult(assignments=self.assignments, is_complete=False, protected_pairs=frozenset(self._protected_pairs))
 
         teams_ok = self._paginate(self.api_client.list_team_assignments, 'team_ansible_id', 'team')
-        return RemoteAssignmentResult(assignments=self.assignments, is_complete=teams_ok)
+        return RemoteAssignmentResult(assignments=self.assignments, is_complete=teams_ok, protected_pairs=frozenset(self._protected_pairs))
+
+    def _process_page(self, results: list, actor_id_key: str, assignment_type: str) -> None:
+        """Add valid assignments from a single response page to ``self.assignments``."""
+        for assignment in results:
+            role_name = assignment['role_definition']
+            if role_name not in self.local_role_names:
+                logger.debug(f"Skipping remote {assignment_type} assignment with unknown local role: {role_name}")
+                continue
+            object_ansible_id = assignment.get('object_ansible_id')
+            ansible_id_or_pk = object_ansible_id or assignment.get('object_id')
+            role_definition = self.local_role_definitions[role_name]
+            if not object_ansible_id and ansible_id_or_pk and role_definition.content_type:
+                # Legacy remote rows may omit object_ansible_id. Validate the
+                # object_id fallback by model type so UUID primary keys remain valid.
+                try:
+                    role_definition.content_type.model_class()._meta.pk.to_python(ansible_id_or_pk)
+                except (TypeError, ValueError, ValidationError) as exc:
+                    actor_id = assignment.get(actor_id_key)
+                    logger.warning(
+                        "Skipping remote %s assignment (actor=%s, role=%s): object_id %r is invalid "
+                        "for the target content type — possible Gateway data corruption: %s",
+                        assignment_type,
+                        actor_id,
+                        role_name,
+                        ansible_id_or_pk,
+                        exc,
+                    )
+                    # The skipped row is not a real revocation; protect its
+                    # matching local assignment during this reconciliation.
+                    self._protected_pairs.add((str(actor_id), role_name, assignment_type))
+                    continue
+            self.assignments.add(
+                AssignmentTuple(
+                    actor_ansible_id=assignment[actor_id_key],
+                    ansible_id_or_pk=ansible_id_or_pk,
+                    role_definition_name=role_name,
+                    assignment_type=assignment_type,
+                )
+            )
 
     def _paginate(self, list_fn, actor_id_key: str, assignment_type: str) -> bool:
         """Paginate a single assignment endpoint, adding results to ``self.assignments``.
@@ -148,20 +197,7 @@ class RemoteAssignmentFetcher:
                     return False
 
                 data = resp.json()
-                for assignment in data.get('results') or []:
-                    role_name = assignment['role_definition']
-                    if role_name not in self.local_role_names:
-                        logger.debug(f"Skipping remote {assignment_type} assignment with unknown local role: {role_name}")
-                        continue
-                    ansible_id_or_pk = assignment.get('object_ansible_id') or assignment.get('object_id')
-                    self.assignments.add(
-                        AssignmentTuple(
-                            actor_ansible_id=assignment[actor_id_key],
-                            ansible_id_or_pk=ansible_id_or_pk,
-                            role_definition_name=role_name,
-                            assignment_type=assignment_type,
-                        )
-                    )
+                self._process_page(data.get('results') or [], actor_id_key, assignment_type)
 
                 if not data.get('next'):
                     return True
@@ -200,11 +236,17 @@ def create_api_client() -> ResourceAPIClient:
     return client
 
 
+def close_manifest_stream(manifest_stream):
+    """Close the manifest stream to free up the connection pool."""
+    if manifest_stream is not None:
+        manifest_stream.close()
+
+
 def fetch_manifest(
     resource_type_name: str,
     api_client: ResourceAPIClient | None = None,
-) -> list[ManifestItem]:
-    """Fetch RESOURCE_SERVER manifest, parses the CSV and returns a list."""
+) -> tuple[list[ManifestItem], bool]:
+    """Fetch RESOURCE_SERVER manifest, parses the CSV and returns a list and a boolean indicating if the data is complete."""
     api_client = api_client or create_api_client()
     api_client.raise_if_bad_request = False  # Status check is needed
 
@@ -220,9 +262,31 @@ def fetch_manifest(
         manifest_stream.raise_for_status()
     except HTTPError as exc:
         raise ResourceSyncHTTPError() from exc
-
-    csv_reader = csv.DictReader(StringIO(manifest_stream.text))
-    return [ManifestItem(**row) for row in csv_reader]
+    try:
+        expected_count = manifest_stream.headers.get("X-Resource-Count")
+        expected_count_int = int(expected_count) if expected_count is not None else None
+        if expected_count_int is None:
+            logger.warning(f"Manifest for {resource_type_name} has no X-Resource-Count header; treating as incomplete out of caution.")
+            close_manifest_stream(manifest_stream)
+            return [], True
+    except ValueError:
+        logger.warning(f"Manifest for {resource_type_name} sent a non-numeric X-Resource-Count header: {expected_count!r}")
+        close_manifest_stream(manifest_stream)
+        return [], True
+    try:
+        data_rows = list(csv.DictReader(StringIO(manifest_stream.text)))
+    except requests.exceptions.RequestException:
+        logger.warning(f"Manifest fetch for {resource_type_name} was interrupted mid-transfer")
+        return [], True
+    finally:
+        close_manifest_stream(manifest_stream)
+    actual_count = len(data_rows)
+    if expected_count_int != actual_count:
+        has_incomplete_data = True
+        logger.warning(f"Manifest count mismatch for {resource_type_name}: expected {expected_count}, got {actual_count}")
+    else:
+        has_incomplete_data = False
+    return [ManifestItem(**row) for row in data_rows], has_incomplete_data
 
 
 def get_orphan_resources(
@@ -554,7 +618,7 @@ class SyncExecutor:
                     data.update(orphan.summary_fields())
                     with transaction.atomic():
                         delete_resource(orphan)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - continue cleaning remaining orphans
                     self.write(f"Error deleting orphaned resource {orphan.ansible_id}: {type(exc).__name__}: {exc}")
                 else:  # persist in the report
                     self.results["deleted"].append(data)
@@ -616,15 +680,29 @@ class SyncExecutor:
             local_assignments = get_local_assignments(service=self.service_filter)
 
             # Deletions are only safe when the remote fetch was complete.
-            # A partial fetch would cause us to delete assignments that
-            # simply weren't fetched.
-            if remote_result.is_complete:
-                to_delete = local_assignments - remote_result.assignments
-                deleted_count, delete_errors = self._apply_assignment_changes(to_delete, delete_local_assignment, "DELETED")
-            else:
+            # A partial fetch means we never saw some assignments, so we cannot
+            # treat their absence as a revocation.
+            if not remote_result.is_complete:
                 self.write("Skipping assignment deletions — remote fetch was incomplete. Will retry on next sync cycle.")
                 logger.warning("Skipping assignment deletions: remote fetch was incomplete. Deletions deferred to next complete sync.")
                 deleted_count, delete_errors = 0, 0
+            else:
+                to_delete = local_assignments - remote_result.assignments
+                if remote_result.protected_pairs:
+                    # Some remote assignments were corrupted and skipped.  Protect the
+                    # matching local assignments (same actor + role + type) from deletion —
+                    # their apparent absence is due to the corruption, not a real revocation.
+                    # All other deletions (different actor/role combinations) proceed normally.
+                    protected = remote_result.protected_pairs
+                    shielded = {a for a in to_delete if (a.actor_ansible_id, a.role_definition_name, a.assignment_type) in protected}
+                    if shielded:
+                        logger.warning(
+                            "Shielding %d local assignment(s) from deletion — their remote counterpart "
+                            "had a corrupted UUID object_id. Will reconcile on next sync cycle.",
+                            len(shielded),
+                        )
+                    to_delete -= shielded
+                deleted_count, delete_errors = self._apply_assignment_changes(to_delete, delete_local_assignment, "DELETED")
 
             # Creations are safe even on a partial fetch.
             to_create = remote_result.assignments - local_assignments
@@ -661,12 +739,22 @@ class SyncExecutor:
 
             self.write(f">>> {resource_type_name}")
             try:
-                manifest_list = fetch_manifest(resource_type_name, api_client=self.api_client)
+                manifest_list, has_incomplete_data = fetch_manifest(resource_type_name, api_client=self.api_client)
             except ManifestNotFound as ex:
                 self.write(str(ex))
                 continue
+            if has_incomplete_data:
+                self.deleted_count = 0  # Reset deleted count to avoid reporting deletions when we can't be sure
+                self.write(
+                    f"Warning: Manifest for {resource_type_name} is incomplete. Some resources may be missing. "
+                    "Skipping orphan clean up to avoid accidental deletion."
+                )
+                logger.warning(
+                    f"Manifest for {resource_type_name} is incomplete. Some resources may be missing.  Skipping orphan clean up to avoid accidental deletion."
+                )
 
-            self._cleanup_orphans(resource_type_name, manifest_list)
+            else:
+                self._cleanup_orphans(resource_type_name, manifest_list)
             self._dispatch_sync_process(manifest_list)
             self._handle_retries()
 

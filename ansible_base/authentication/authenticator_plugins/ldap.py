@@ -289,7 +289,7 @@ class LDAPConfiguration(BaseAuthenticatorConfiguration):
         ui_field_label=_('LDAP Bind DN'),
     )
     BIND_PASSWORD = CharField(
-        help_text=_("The password used for BIND_DN."),
+        help_text=_("The password used for LDAP Bind DN."),
         allow_null=False,
         required=False,
         ui_field_label=_('LDAP Bind Password'),
@@ -471,7 +471,9 @@ class LDAPSettings(BaseLDAPSettings):
 
 class AuthenticatorPlugin(LDAPBackend, AbstractAuthenticatorPlugin):
     configuration_class = LDAPConfiguration
+    configuration_encrypted_fields = ['BIND_PASSWORD']
     type = 'LDAP'
+    display_name = _("LDAP")
     category = "password"
 
     def __init__(self, database_instance=None, *args, **kwargs):
@@ -479,7 +481,6 @@ class AuthenticatorPlugin(LDAPBackend, AbstractAuthenticatorPlugin):
         self.database_instance = database_instance
         if database_instance:
             self.settings = LDAPSettings(defaults=database_instance.configuration)
-        self.configuration_encrypted_fields = ['BIND_PASSWORD']
         self.set_logger(logger)
 
     def authenticate(self, request, username=None, password=None, **kwargs):

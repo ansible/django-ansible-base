@@ -3,17 +3,20 @@ import logging
 import threading
 from collections import defaultdict
 from collections.abc import Iterable
-from typing import Optional, Union
+from itertools import islice
+from typing import Any, Optional, Union
 from uuid import UUID
 
 from django.conf import settings
-from django.db import transaction
+from django.db import connections, transaction
 from django.db.models import Q
 from django.db.utils import IntegrityError
 
-from ansible_base.rbac.models import ObjectRole, RoleEvaluation, RoleEvaluationUUID, get_evaluation_model
+from ansible_base.lib.mssql.params import in_chunks
+from ansible_base.rbac.models import ObjectRole, RoleEvaluation, RoleEvaluationUUID, RoleTeamAssignment, RoleUserAssignment, get_evaluation_model
 from ansible_base.rbac.permission_registry import permission_registry
 from ansible_base.rbac.prefetch import EvaluationsPrefetch, TypesPrefetch
+from ansible_base.rbac.remote import GenericObject
 
 logger = logging.getLogger('ansible_base.rbac.caching')
 
@@ -74,13 +77,69 @@ def bulk_ancestor_roles(team_pks: Iterable[int]) -> set['ObjectRole']:
     return set(ObjectRole.objects.filter(permission_partials__in=ancestor_evals))
 
 
+def _merge_delete_results(*results: tuple[int, dict[str, int]]) -> tuple[int, dict[str, int]]:
+    """Combine (count, {model_label: count}) pairs the way Django's collector does."""
+    total = 0
+    by_model: dict[str, int] = {}
+    for count, model_counts in results:
+        total += count
+        for label, model_count in model_counts.items():
+            by_model[label] = by_model.get(label, 0) + model_count
+    return total, by_model
+
+
+def delete_object_roles(queryset) -> tuple[int, dict[str, int]]:
+    """Delete ObjectRoles and their assignments safely on SQL Server.
+
+    Django temporarily sets nullable cascading foreign keys to NULL on
+    databases that cannot defer constraint checks. For assignments this can
+    turn two object-scoped grants into duplicate global grants and violate the
+    global-assignment unique constraint. Remove those assignment rows first so
+    the ObjectRole cascade has no nullable foreign keys to update.
+    """
+    # Route through the write alias, like Django's own QuerySet.delete:
+    # without _for_write, queryset.db resolves to the router's read database.
+    queryset._for_write = True
+    using = queryset.db
+    if not isinstance(using, str) or connections[using].vendor != "microsoft":
+        return queryset.delete()
+
+    deleted_count = 0
+    deleted_by_model = {}
+    with transaction.atomic(using=using):
+        candidate_ids = set(queryset.values_list("pk", flat=True))
+        if not candidate_ids:
+            return 0, {}
+
+        # Lock only the ObjectRole rows. This prevents a concurrent assignment
+        # from appearing after assignment cleanup but before the cascade.
+        object_role_ids = set(ObjectRole.objects.using(using).select_for_update().filter(pk__in=candidate_ids).values_list("pk", flat=True))
+        if not object_role_ids:
+            return 0, {}
+
+        for assignment_model in (RoleUserAssignment, RoleTeamAssignment):
+            count, model_counts = assignment_model.objects.using(using).filter(object_role_id__in=object_role_ids).delete()
+            deleted_count += count
+            for label, model_count in model_counts.items():
+                deleted_by_model[label] = deleted_by_model.get(label, 0) + model_count
+
+        # _base_manager is a plain Manager: ObjectRole's own queryset delete
+        # routes through delete_object_roles, so going through it here would recurse.
+        count, model_counts = ObjectRole._base_manager.using(using).filter(pk__in=object_role_ids).delete()
+        deleted_count += count
+        for label, model_count in model_counts.items():
+            deleted_by_model[label] = deleted_by_model.get(label, 0) + model_count
+
+    return deleted_count, deleted_by_model
+
+
 def cleanup_deleted_team_roles(team_pks: set[int]) -> tuple[set['ObjectRole'], set[int]]:
     """Remove ObjectRoles and evaluations for deleted teams. Called by defer_rbac_computations flush."""
     ancestor_roles = bulk_ancestor_roles(team_pks)
     team_ct_id = permission_registry.team_ct_id
     RoleEvaluation.objects.filter(content_type_id=team_ct_id, object_id__in=team_pks).delete()
     deleted_or_ids = set(ObjectRole.objects.filter(content_type_id=team_ct_id, object_id__in=team_pks).values_list('id', flat=True))
-    ObjectRole.objects.filter(id__in=deleted_or_ids).delete()
+    delete_object_roles(ObjectRole.objects.filter(id__in=deleted_or_ids))
     eval_model = get_evaluation_model(permission_registry.team_model)
     eval_model.objects.filter(content_type_id=team_ct_id, object_id__in=team_pks).delete()
     return ancestor_roles, deleted_or_ids
@@ -94,7 +153,7 @@ def cleanup_deleted_object_roles(object_pks: list[tuple[int, int | UUID]]) -> se
     deleted_or_ids: set[int] = set()
     for ct_id, obj_ids in by_ct.items():
         batch_ids = set(ObjectRole.objects.filter(content_type_id=ct_id, object_id__in=obj_ids).values_list('id', flat=True))
-        ObjectRole.objects.filter(id__in=batch_ids).delete()
+        delete_object_roles(ObjectRole.objects.filter(id__in=batch_ids))
         deleted_or_ids.update(batch_ids)
         uuid_ids = {oid for oid in obj_ids if isinstance(oid, UUID)}
         int_ids = obj_ids - uuid_ids
@@ -107,19 +166,22 @@ def cleanup_deleted_object_roles(object_pks: list[tuple[int, int | UUID]]) -> se
 
 def cleanup_orphaned_object_roles() -> int:
     """Delete ObjectRoles with no user or team assignments."""
-    deleted_count, _ = ObjectRole.objects.filter(users__isnull=True, teams__isnull=True).delete()
+    deleted_count, _ = delete_object_roles(ObjectRole.objects.filter(users__isnull=True, teams__isnull=True))
     if deleted_count:
         logger.info('Cleaned up %d orphaned ObjectRole(s)', deleted_count)
     return deleted_count
 
 
-def object_roles_for_parents(parent_gfks: set[tuple]) -> set['ObjectRole']:
+def object_roles_for_parents(parent_gfks: set[GenericObject]) -> set['ObjectRole']:
     """Return ObjectRoles affected by created objects via their parent chain. Called by defer_rbac_computations flush."""
-    q_exprs = [Q(content_type=parent_ct, object_id=parent_id) for parent_ct, parent_id in parent_gfks]
-    q_filter = q_exprs[0]
-    for next_q in q_exprs[1:]:
-        q_filter |= next_q
-    to_update = set(ObjectRole.objects.filter(q_filter))
+    to_update: set[ObjectRole] = set()
+    # OR-ed Q pairs bind both values inline, so chunk under the SQL Server parameter limit
+    for chunk in in_chunks(parent_gfks, params_per_value=2):
+        q_exprs = [Q(content_type_id=parent.content_type_id, object_id=parent.pk) for parent in chunk]
+        q_filter = q_exprs[0]
+        for next_q in q_exprs[1:]:
+            q_filter |= next_q
+        to_update.update(ObjectRole.objects.filter(q_filter))
     ancestors = set(ObjectRole.objects.filter(provides_teams__has_roles__in=to_update))
     to_update.update(ancestors)
     return to_update
@@ -350,8 +412,20 @@ def compute_team_member_roles(team_ids=None):
             team.member_roles.remove(*to_remove)
 
 
+def _evaluation_sort_key(evaluation):
+    """Sort key in the column order of the unique index one_entry_per_object_permission_and_role.
+
+    An insert that hits a row inserted by a still-open transaction waits for that
+    transaction. Two recomputes inserting overlapping rows in different orders can wait
+    on each other, a deadlock. Inserting in one canonical order makes those waits linear.
+    """
+    return (evaluation.object_id, evaluation.content_type_id, evaluation.codename, evaluation.role_id)
+
+
 def _safe_bulk_create_evaluations(model, evaluations, ignore_conflicts):
     """bulk_create RoleEvaluation rows, handling concurrent ObjectRole deletions.
+
+    Rows are inserted in unique-index order, see _evaluation_sort_key.
 
     ignore_conflicts (ON CONFLICT DO NOTHING) only suppresses unique-constraint
     violations.  A concurrent ObjectRole deletion causes an FK violation on
@@ -360,6 +434,7 @@ def _safe_bulk_create_evaluations(model, evaluations, ignore_conflicts):
     """
     if not evaluations:
         return
+    evaluations = sorted(evaluations, key=_evaluation_sort_key)
     try:
         with transaction.atomic():
             model.objects.bulk_create(evaluations, ignore_conflicts=ignore_conflicts)
@@ -385,9 +460,17 @@ class EvaluationUpdates:
         self.to_delete: set[tuple[int, type]] = set()
         self.to_add: list = []
 
-    def collect(self, object_role, types_prefetch, evaluations_prefetch=None, object_pk=None, object_ct_id=None):
+    def collect(
+        self,
+        object_role,
+        types_prefetch,
+        evaluations_prefetch=None,
+        child_ids_cache=None,
+    ):
         role_to_delete, role_to_add = object_role.needed_cache_updates(
-            types_prefetch=types_prefetch, evaluations_prefetch=evaluations_prefetch, object_pk=object_pk, object_ct_id=object_ct_id
+            types_prefetch=types_prefetch,
+            child_ids_cache=child_ids_cache,
+            evaluations_prefetch=evaluations_prefetch,
         )
         if role_to_delete:
             logger.debug('Removing %d object-permissions from ObjectRole(pk=%s)', len(role_to_delete), object_role.pk)
@@ -438,8 +521,7 @@ class EvaluationUpdates:
 def recompute_role_evaluations(
     object_roles: Iterable[ObjectRole],
     types_prefetch: Optional[TypesPrefetch] = None,
-    object_pk: Optional[Union[int, UUID]] = None,
-    object_ct_id: Optional[int] = None,
+    prefetch_evaluations: bool = False,
 ) -> None:
     """Recompute RoleEvaluation entries for a specific set of ObjectRoles.
 
@@ -447,15 +529,237 @@ def recompute_role_evaluations(
     data) against existing RoleEvaluation rows, then bulk-creates missing
     entries and bulk-deletes stale ones.
 
-    When object_pk and object_ct_id are provided, the scope is narrowed to
-    a single target object (used by post_save signals for look-ahead).
+    The roles are recomputed in full, batch-loading their existing evaluations
+    and team-held roles per chunk the same way recompute_all_role_evaluations
+    does, instead of one query per role. A just-created object is handled by
+    recompute_role_evaluations_for_created instead.
     """
     if types_prefetch is None:
         types_prefetch = TypesPrefetch.from_db()
 
+    child_ids_cache = None
+    evaluations_prefetch = None
+    if prefetch_evaluations:
+        object_roles = list(object_roles)
+
+        roles_for_child_cache, evaluations_prefetch = _parse_roles_for_child_cache(object_roles)
+        child_ids_cache = _build_child_ids_cache(roles_for_child_cache, types_prefetch)
+
     updates = EvaluationUpdates()
-    for object_role in object_roles:
-        updates.collect(object_role, types_prefetch, object_pk=object_pk, object_ct_id=object_ct_id)
+    roles = iter(object_roles)
+    while chunk := list(islice(roles, RECOMPUTE_CHUNK_SIZE)):
+        chunk_prefetch = evaluations_prefetch or EvaluationsPrefetch.from_roles(chunk)
+        for object_role in chunk:
+            updates.collect(
+                object_role,
+                types_prefetch,
+                evaluations_prefetch=chunk_prefetch,
+                child_ids_cache=child_ids_cache,
+            )
+    updates.apply()
+
+
+def _parse_roles_for_child_cache(object_roles: list[ObjectRole]) -> tuple[dict[int, ObjectRole], EvaluationsPrefetch]:
+    """Parse roles for child cache."""
+    roles_for_child_cache = {role.pk: role for role in object_roles}
+    evaluations_prefetch = EvaluationsPrefetch.from_roles(object_roles)
+
+    for role in object_roles:
+        for team_role in evaluations_prefetch.get_team_roles(role.pk):
+            roles_for_child_cache[team_role.pk] = team_role
+    return roles_for_child_cache, evaluations_prefetch
+
+
+def _build_child_ids_cache(roles_for_child_cache, types_prefetch: TypesPrefetch) -> dict[tuple[Any, Any], dict[str, set[Any]]]:
+    """Build query groups for child objects."""
+    child_query_groups = {}
+    child_ids_cache = {}
+    for object_role in roles_for_child_cache.values():
+        for permission in types_prefetch.permissions_for_object_role(object_role):
+            eval_ct_id, child_model, filter_path = object_role.get_child_filters(
+                permission, types_prefetch.get_content_type(object_role.content_type_id), types_prefetch
+            )
+            if not eval_ct_id or child_model is None or filter_path is None:
+                continue
+            cache_key = (child_model, filter_path)
+            child_query_groups.setdefault(cache_key, set()).add(object_role.object_id)
+
+    for (child_model, filter_path), parent_ids in child_query_groups.items():
+        parent_field = filter_path if filter_path.endswith("_id") else f"{filter_path}_id"
+
+        children_by_parent = {str(parent_id): set() for parent_id in parent_ids}
+        for child_id, parent_id in child_model.objects.filter(**{f"{filter_path}__in": parent_ids}).values_list('pk', parent_field):
+            children_by_parent[str(parent_id)].add(child_id)
+
+        child_ids_cache[(child_model, filter_path)] = children_by_parent
+    return child_ids_cache
+
+
+def _created_role_teams(role_pks: list[int]) -> tuple[dict[int, set[int]], set[int]]:
+    """Map each role in role_pks to the teams it provides membership to.
+
+    These are the roles being recomputed (e.g. a team's member role). Returns
+    (role_pk -> team_ids, union of all team_ids) via a single query on the
+    provides_teams through table.
+    """
+    role_to_teams: dict[int, set[int]] = defaultdict(set)
+    through = ObjectRole.provides_teams.through
+    for role_pk, team_id in through.objects.filter(objectrole_id__in=role_pks).values_list('objectrole_id', 'team_id'):
+        role_to_teams[role_pk].add(team_id)
+    return role_to_teams, set().union(*role_to_teams.values()) if role_to_teams else set()
+
+
+def _created_team_roles(
+    team_ids: set[int],
+    object_ct_id: int,
+    parent_keys: set[tuple[int, str]],
+    granting_rd_ids: set[int],
+) -> tuple[dict[int, ObjectRole], dict[int, set[int]]]:
+    """Load the roles held by team_ids that can grant on the created object.
+
+    The inverse direction of _created_role_teams: given teams, find the roles
+    assigned *to* those teams, limited to roles on the object itself or on one
+    of its parents (parent_keys) whose definition can grant on the object type
+    (granting_rd_ids). Returns (role_pk -> ObjectRole, team_id -> held role_pks).
+    """
+    team_roles_by_pk: dict[int, ObjectRole] = {}
+    team_to_role_pks: dict[int, set[int]] = defaultdict(set)
+    if not team_ids:
+        return team_roles_by_pk, team_to_role_pks
+
+    # OR-ed Q pairs bind both values inline, so chunk under the SQL Server parameter limit
+    for chunk in in_chunks(parent_keys, params_per_value=2):
+        relevant_filter = Q(content_type_id=object_ct_id, object_id__in=[])
+        for ct_id, parent_id in chunk:
+            relevant_filter |= Q(content_type_id=ct_id, object_id=parent_id)
+        relevant_filter &= Q(role_definition_id__in=granting_rd_ids)
+        team_roles_by_pk.update({role.pk: role for role in ObjectRole.objects.filter(teams__in=team_ids).filter(relevant_filter).distinct()})
+    if not team_roles_by_pk:
+        return team_roles_by_pk, team_to_role_pks
+
+    assignment_model = ObjectRole.teams.through
+    for team_id, role_pk in assignment_model.objects.filter(team_id__in=team_ids, object_role_id__in=team_roles_by_pk.keys()).values_list(
+        'team_id', 'object_role_id'
+    ):
+        team_to_role_pks[team_id].add(role_pk)
+    return team_roles_by_pk, team_to_role_pks
+
+
+def _created_existing_evaluations(role_pks: list[int], object_pk: int | UUID, object_ct_id: int) -> dict[int, dict]:
+    """Load the RoleEvaluation rows that already exist for the created object.
+
+    Returns role_pk -> {(codename, content_type_id, object_id): evaluation_id},
+    reading from RoleEvaluationUUID when the object is UUID-keyed.
+    """
+    evaluation_model = RoleEvaluationUUID if isinstance(object_pk, UUID) else RoleEvaluation
+    existing: dict[int, dict] = defaultdict(dict)
+    for eval_id, role_pk, codename, ct_id, obj_id in evaluation_model.objects.filter(
+        role_id__in=role_pks, content_type_id=object_ct_id, object_id=object_pk
+    ).values_list('id', 'role_id', 'codename', 'content_type_id', 'object_id'):
+        existing[role_pk][(codename, ct_id, obj_id)] = eval_id
+    return existing
+
+
+def _collect_created_role_updates(
+    role: ObjectRole,
+    direct_keys: set[tuple[int, str]],
+    role_to_teams: dict[int, set[int]],
+    team_to_role_pks: dict[int, set[int]],
+    team_roles_by_pk: dict[int, ObjectRole],
+    expected_by_role_pk: dict[int, set],
+    granting_rd_ids: set[int],
+    types_prefetch: TypesPrefetch,
+    look_ahead: GenericObject,
+    existing: dict[int, dict],
+    updates: EvaluationUpdates,
+) -> None:
+    """Diff one role's expected evaluations on the created object against existing ones.
+
+    A role's expected set is the union of its own direct permissions (only when
+    its object is the created object or a parent of it, and its definition can
+    grant on the object type) and the permissions of every team-held role
+    reached through the teams it provides membership to.
+    Missing rows are queued on updates.to_add, stale rows on updates.to_delete.
+    expected_by_role_pk memoizes per-role results across calls.
+    """
+
+    def expected_for(expected_role: ObjectRole) -> set:
+        if expected_role.pk not in expected_by_role_pk:
+            expected_by_role_pk[expected_role.pk] = expected_role.expected_direct_permissions(types_prefetch, look_ahead=look_ahead)
+        return expected_by_role_pk[expected_role.pk]
+
+    expected: set = set()
+    if (role.content_type_id, str(role.object_id)) in direct_keys and role.role_definition_id in granting_rd_ids:
+        expected |= expected_for(role)
+    for team_id in role_to_teams.get(role.pk, ()):
+        for team_role_pk in team_to_role_pks.get(team_id, ()):
+            expected |= expected_for(team_roles_by_pk[team_role_pk])
+
+    role_existing = existing.get(role.pk, {})
+    for key in role_existing.keys() - expected:
+        updates.to_delete.add((role_existing[key], type(key[2])))
+    for codename, ct_id, obj_id in expected - role_existing.keys():
+        updates.to_add.append(RoleEvaluation(codename=codename, content_type_id=ct_id, object_id=obj_id, role=role))
+
+
+def recompute_role_evaluations_for_created(
+    object_roles: Iterable[ObjectRole],
+    look_ahead: GenericObject,
+    target_parents: Iterable[GenericObject],
+    types_prefetch: Optional[TypesPrefetch] = None,
+) -> None:
+    """Recompute RoleEvaluation entries for a single, just-created object.
+
+    look_ahead is that object and target_parents its parent chain. The work is
+    organised around the object instead of around each role:
+
+    * one query loads the teams every role provides membership to,
+    * one query loads the team-held roles that can grant on the new object
+      (roles on the object itself or on its parent chain),
+    * one query maps those teams to those roles,
+    * one query loads whatever evaluations already exist for the object,
+    * each relevant role's expected evaluations are computed once.
+
+    A role's own object can only contribute if it is the new object or one of its
+    parents; other roles in object_roles contribute purely through their teams.
+    """
+    if types_prefetch is None:
+        types_prefetch = TypesPrefetch.from_db()
+    roles = list(object_roles)
+    if not roles:
+        return
+    role_pks = [r.pk for r in roles]
+    object_pk = look_ahead.pk
+    object_ct_id = look_ahead.content_type_id
+    object_id_str = str(object_pk)
+    parent_keys = {(parent.content_type_id, str(parent.pk)) for parent in target_parents}
+    direct_keys = parent_keys | {(object_ct_id, object_id_str)}
+
+    role_to_teams, team_ids = _created_role_teams(role_pks)
+    granting_rd_ids = types_prefetch.role_definition_ids_granting(object_ct_id)
+    team_roles_by_pk, team_to_role_pks = _created_team_roles(
+        team_ids,
+        object_ct_id,
+        parent_keys | {(object_ct_id, object_id_str)},
+        granting_rd_ids,
+    )
+    existing = _created_existing_evaluations(role_pks, object_pk, object_ct_id)
+    expected_by_role_pk: dict[int, set] = {}
+    updates = EvaluationUpdates()
+    for role in roles:
+        _collect_created_role_updates(
+            role,
+            direct_keys,
+            role_to_teams,
+            team_to_role_pks,
+            team_roles_by_pk,
+            expected_by_role_pk,
+            granting_rd_ids,
+            types_prefetch,
+            look_ahead,
+            existing,
+            updates,
+        )
     updates.apply()
 
 
@@ -477,7 +781,7 @@ def recompute_all_role_evaluations() -> None:
         last_pk = chunk[-1].pk
         evaluations_prefetch = EvaluationsPrefetch.from_roles(chunk)
         for object_role in chunk:
-            updates.collect(object_role, types_prefetch, evaluations_prefetch)
+            updates.collect(object_role, types_prefetch, evaluations_prefetch=evaluations_prefetch)
         del chunk, evaluations_prefetch
         gc.collect()
 

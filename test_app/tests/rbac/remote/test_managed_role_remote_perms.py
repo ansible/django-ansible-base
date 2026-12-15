@@ -5,6 +5,7 @@ from django.test import override_settings
 from ansible_base.rbac import permission_registry
 from ansible_base.rbac.models import DABContentType, DABPermission, RoleDefinition
 from ansible_base.rbac.remote import get_resource_prefix
+from test_app.models import Organization
 
 
 @pytest.mark.django_db
@@ -60,6 +61,33 @@ def test_remote_permission_load_update_roles():
     # calling twice should be fine
     DABContentType.objects.load_remote_objects(remote_types)
     DABPermission.objects.load_remote_objects(remote_perms, update_managed=True)
+
+
+@pytest.mark.django_db
+def test_remote_organization_permission_updates_org_admin(org_admin_rd):
+    """Permissions imported for shared.organization should be added to Organization Admin."""
+    org_ct = permission_registry.content_type_model.objects.get_for_model(Organization)
+    codenames = {'view_automation_dashboard', 'change_automation_dashboard'}
+
+    DABPermission.objects.filter(content_type=org_ct, codename__in=codenames).delete()
+    assert not DABPermission.objects.filter(content_type=org_ct, codename__in=codenames).exists()
+    assert not org_admin_rd.permissions.filter(codename__in=codenames).exists()
+
+    DABPermission.objects.load_remote_objects(
+        [
+            {
+                'codename': codename,
+                'content_type': org_ct.api_slug,
+                'api_slug': f'{org_ct.service}.{codename}',
+                'name': f'Remote {codename}',
+            }
+            for codename in codenames
+        ],
+        update_managed=True,
+    )
+
+    assert set(DABPermission.objects.filter(content_type=org_ct, codename__in=codenames).values_list('codename', flat=True)) == codenames
+    assert set(org_admin_rd.permissions.filter(codename__in=codenames).values_list('codename', flat=True)) == codenames
 
 
 @pytest.mark.django_db

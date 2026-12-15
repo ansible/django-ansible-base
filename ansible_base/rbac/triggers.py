@@ -1,7 +1,6 @@
 import logging
 from contextlib import contextmanager
-from typing import Generator, Optional, Union
-from uuid import UUID
+from typing import Generator, Optional
 
 from django.db import connection
 from django.db.models import Model
@@ -16,13 +15,16 @@ from ansible_base.rbac.caching import (
     cleanup_orphaned_object_roles,
     compute_team_member_roles,
     defer_rbac_state,
+    delete_object_roles,
     object_roles_for_parents,
     recompute_all_role_evaluations,
     recompute_role_evaluations,
+    recompute_role_evaluations_for_created,
     team_ids_from_role_target,
 )
 from ansible_base.rbac.models import ObjectRole, RoleDefinition, get_evaluation_model
 from ansible_base.rbac.permission_registry import permission_registry
+from ansible_base.rbac.remote import GenericObject
 from ansible_base.rbac.validators import validate_team_assignment_enabled
 
 logger = logging.getLogger('ansible_base.rbac.triggers')
@@ -34,10 +36,16 @@ _SENTINEL = object()
 As the caching module will fill in cached data,
 this module shall manage the calling of the caching methods.
 Sounds simple, but is actually more complicated that the caching logic itself.
+
+The bulk assignment signals (dab_rbac_assignments_created, dab_rbac_assignments_pre_delete)
+are documented in docs/apps/rbac/bulk_operations.md#assignment-signals.
 """
 
 
 dab_post_migrate = Signal()
+
+dab_rbac_assignments_created = Signal()
+dab_rbac_assignments_pre_delete = Signal()
 
 
 def _recompute_team_ids_for_assignment(
@@ -180,9 +188,9 @@ def defer_rbac_computations() -> Generator[None, None, None]:
         _reset_and_flush_deferred_rbac(suppress_flush_errors=False)
 
 
-def _process_created_instances(created_instances) -> tuple[set[tuple], set[int]]:
-    """Extract parent GFKs and team IDs from deferred created instances."""
-    all_parent_gfks: set[tuple] = set()
+def _process_created_instances(created_instances) -> tuple[set[GenericObject], set[int]]:
+    """Extract parent objects and team IDs from deferred created instances."""
+    all_parent_gfks: set[GenericObject] = set()
     team_ids: set[int] = set()
     for instance, _, _ in created_instances:
         parent_gfks = get_parent_ids(instance)
@@ -301,7 +309,8 @@ def rbac_post_init_set_original_parent(sender, instance, **kwargs):
     instance.__rbac_original_parent_id = getattr(instance, parent_id_name)
 
 
-def get_parent_ids(instance) -> list[tuple[Model, Union[int, UUID]]]:
+def get_parent_ids(instance) -> list[GenericObject]:
+    """Return the instance's whole parent chain, nearest parent first."""
     parent_field_name = permission_registry.get_parent_fd_name(instance)
     if not parent_field_name:
         return []
@@ -312,32 +321,53 @@ def get_parent_ids(instance) -> list[tuple[Model, Union[int, UUID]]]:
         parent_obj = getattr(instance, parent_field_name)
         if parent_obj:
             parent_ct = permission_registry.content_type_model.objects.get_for_model(parent_cls)
-            return [(parent_ct, parent_obj.pk)] + get_parent_ids(parent_obj)
+            return [GenericObject(parent_ct.id, parent_obj.pk)] + get_parent_ids(parent_obj)
     else:
         parent_id = getattr(instance, f'{parent_field_name}_id')
         if parent_id:
             parent_ct = permission_registry.content_type_model.objects.get_for_model(parent_cls)
-            return [(parent_ct, parent_id)]
+            return [GenericObject(parent_ct.id, parent_id)]
     return []
 
 
-def post_save_update_obj_permissions(instance, object_pk=None, object_ct_id=None):
-    "Utility method shared by multiple signals"
-    # Account for organization roles (and other parent objects), new and old
+def _get_parent_gfks_for_update(instance):
+    """Return the parent GFKs to recompute for this object and, on a move, the roles that granted on it before."""
     parent_gfks = get_parent_ids(instance)
+    if not hasattr(instance, '__rbac_original_parent_id'):
+        return parent_gfks, set()
 
-    if hasattr(instance, '__rbac_original_parent_id'):
-        parent_cls = permission_registry.get_parent_model(instance)
-        parent_ct = permission_registry.content_type_model.objects.get_for_model(parent_cls)
-        parent_obj = parent_cls(pk=instance.__rbac_original_parent_id)
-        parent_gfks += get_parent_ids(parent_obj)
-        parent_gfks.append((parent_ct, instance.__rbac_original_parent_id))
-        delattr(instance, '__rbac_original_parent_id')
+    original_parent_id = instance.__rbac_original_parent_id
+    delattr(instance, '__rbac_original_parent_id')
+    current_parent_id = getattr(instance, f'{permission_registry.get_parent_fd_name(instance)}_id')
+    if original_parent_id is None or original_parent_id == current_parent_id:
+        return parent_gfks, set()
+
+    parent_cls = permission_registry.get_parent_model(instance)
+    parent_ct = permission_registry.content_type_model.objects.get_for_model(parent_cls)
+    parent_gfks.append(GenericObject(parent_ct.id, original_parent_id))
+    # Roles on the old parent's own parents (e.g. a namespace's organization) granted on this
+    # object too. Rather than walk the old chain, which needs the old parent to still exist
+    # (it may be deleted concurrently), recompute every role that holds a cached evaluation
+    # for this object; any that no longer applies loses it.
+    obj_ct = permission_registry.content_type_model.objects.get_for_model(instance)
+    cached_role_ids = get_evaluation_model(instance).objects.filter(content_type_id=obj_ct.id, object_id=instance.pk).values('role_id')
+    return parent_gfks, set(ObjectRole.objects.filter(id__in=cached_role_ids))
+
+
+def post_save_update_obj_permissions(instance, look_ahead: bool = False):
+    """Utility method shared by multiple signals
+
+    With look_ahead, the recompute is narrowed to evaluations on this instance,
+    which is correct when the instance was just created and nothing else changed.
+    """
+    # Account for organization roles (and other parent objects), new and old
+    parent_gfks, roles_granting_before_move = _get_parent_gfks_for_update(instance)
 
     if parent_gfks:
         to_update = object_roles_for_parents(set(parent_gfks))
     else:
         to_update = set()
+    to_update |= roles_granting_before_move
 
     # If the actual object changed (created or modified) was a team, any org role
     # that has member_team needs to be updated, and any parent teams that have that role
@@ -345,7 +375,12 @@ def post_save_update_obj_permissions(instance, object_pk=None, object_ct_id=None
         compute_team_member_roles(team_ids=[instance.id])
 
     if to_update:
-        recompute_role_evaluations(to_update, object_pk=object_pk, object_ct_id=object_ct_id)
+        if look_ahead:
+            obj_ct = permission_registry.content_type_model.objects.get_for_model(instance)
+            target = GenericObject(obj_ct.id, instance.pk)
+            recompute_role_evaluations_for_created(to_update, look_ahead=target, target_parents=parent_gfks)
+        else:
+            recompute_role_evaluations(to_update)
 
 
 def rbac_pre_save_identify_changes(instance, *args, **kwargs):
@@ -364,6 +399,18 @@ def rbac_pre_save_identify_changes(instance, *args, **kwargs):
         instance.__rbac_original_parent_id = getattr(type(instance).objects.only('pk').get(pk=instance.pk), f'{parent_field_name}_id')
 
 
+def _moved_object_is_leaf(instance) -> bool:
+    """True if a parent change of this object affects only its own evaluations.
+
+    An object with registered child models (e.g. a namespace with collections) drags
+    its children along, and a team's move changes what its member role inherits, so
+    those need the full recompute of the old and new parent roles.
+    """
+    if instance._meta.model_name == permission_registry.team_model._meta.model_name:
+        return False
+    return not permission_registry.get_child_models(type(instance))
+
+
 def rbac_post_save_update_evaluations(instance, created, *args, **kwargs):
     """
     Connect to post_save signal for objects in the permission registry
@@ -377,11 +424,12 @@ def rbac_post_save_update_evaluations(instance, created, *args, **kwargs):
     # If child object is created and parent object has existing ObjectRoles
     # evaluations for the parent object roles need to be added
     if created:
+        instance.__rbac_original_parent_id = getattr(instance, f'{parent_field_name}_id')
         obj_ct_id = permission_registry.content_type_model.objects.get_for_model(instance).id
         if defer_rbac_state.active:
             defer_rbac_state.created_instances.append((instance, instance.pk, obj_ct_id))
             return
-        post_save_update_obj_permissions(instance, object_pk=instance.pk, object_ct_id=obj_ct_id)
+        post_save_update_obj_permissions(instance, look_ahead=True)
         return
 
     # The parent object can not have changed if update_fields was given and did not list that field
@@ -393,7 +441,10 @@ def rbac_post_save_update_evaluations(instance, created, *args, **kwargs):
     current_parent_id = getattr(instance, f'{parent_field_name}_id')
     if hasattr(instance, '__rbac_original_parent_id') and instance.__rbac_original_parent_id != current_parent_id:
         logger.info(f'Object {instance} changed RBAC parent {instance.__rbac_original_parent_id}-->{current_parent_id}')
-        post_save_update_obj_permissions(instance)
+        if _moved_object_is_leaf(instance):
+            post_save_update_obj_permissions(instance, look_ahead=True)
+        else:
+            post_save_update_obj_permissions(instance)
 
 
 def team_pre_delete(instance: Model, *args, **kwargs) -> None:
@@ -430,7 +481,7 @@ def rbac_post_delete_remove_object_roles(instance: Model, *args, **kwargs) -> No
         return
 
     ct = permission_registry.content_type_model.objects.get_for_model(instance)
-    deleted_count, _ = ObjectRole.objects.filter(content_type=ct, object_id=instance.pk).delete()
+    deleted_count, _ = delete_object_roles(ObjectRole.objects.filter(content_type=ct, object_id=instance.pk))
 
     parent_field_name = permission_registry.get_parent_fd_name(instance)
     if parent_field_name:

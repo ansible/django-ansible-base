@@ -21,7 +21,14 @@ from ansible_base.lib.utils.views.permissions import try_add_oauth2_scope_permis
 from ansible_base.resource_registry.constants import SHARED_USER_RESOURCE_TYPE
 from ansible_base.resource_registry.models import Resource, ResourceType, service_id
 from ansible_base.resource_registry.registry import get_registry
-from ansible_base.resource_registry.serializers import BulkResourceUpdateItemSerializer, ResourceListSerializer, ResourceSerializer, ResourceTypeSerializer
+from ansible_base.resource_registry.serializers import (
+    BulkResourceUpdateItemSerializer,
+    BulkResourceUpdateRequestSerializer,
+    ResourceListSerializer,
+    ResourceSerializer,
+    ResourceTypeSerializer,
+    ServiceIndexMetadataSerializer,
+)
 from ansible_base.rest_filters.rest_framework.field_lookup_backend import FieldLookupBackend
 from ansible_base.rest_filters.rest_framework.order_backend import OrderByBackend
 from ansible_base.rest_filters.rest_framework.type_filter_backend import TypeFilterBackend
@@ -112,6 +119,13 @@ class ResourceViewSet(
 
         return super().get_serializer_class()
 
+    def get_queryset(self):
+        qs = super().get_queryset()
+        extra = self.request.query_params.get("extra_fields", "")
+        if "resource_data" in extra.split(","):
+            qs = qs.prefetch_related("content_object")
+        return qs
+
     @extend_schema_if_available(
         description="List all resources. Accepts an optional 'extra_fields' query parameter "
         "(comma-separated) to include additional fields in the response. "
@@ -125,6 +139,46 @@ class ResourceViewSet(
 
     MAX_BULK_SIZE = 1000
 
+    @extend_schema_if_available(
+        request=BulkResourceUpdateRequestSerializer,
+        responses={
+            status.HTTP_200_OK: {
+                "type": "object",
+                "properties": {
+                    "updated": {"type": "integer"},
+                    "errors": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                    },
+                },
+                "required": ["updated", "errors"],
+            },
+            status.HTTP_400_BAD_REQUEST: {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "detail": {"type": "string"},
+                        },
+                        "required": ["detail"],
+                    },
+                    {
+                        "type": "array",
+                        "items": {"type": "object"},
+                    },
+                ],
+            },
+        },
+        description=(
+            "Bulk-update resource metadata for up to "
+            f"{MAX_BULK_SIZE} resources per request. "
+            "Accepts a JSON object with an 'items' key containing a list "
+            "of update objects. Each object must contain 'ansible_id' and "
+            "at least one of: 'new_service_id', 'new_ansible_id', "
+            "'is_partially_migrated', 'resource_data'. Returns a summary "
+            "with the count of updated resources and any per-item errors."
+        ),
+    )
     @action(detail=False, methods=["post"], url_path="bulk-update")
     def bulk_update(self, request, *args, **kwargs):
         """
@@ -319,11 +373,15 @@ class ResourceTypeViewSet(
 
         if name == SHARED_USER_RESOURCE_TYPE and (system_user := getattr(settings, "SYSTEM_USERNAME", None)):
             resources = resources.exclude(name=system_user)
+        resources = list(resources)
+        count = len(resources)  # force evaluation to avoid lazy queryset issues in streaming response
 
         if not resources:
             return HttpResponseNotFound()
 
-        return CSVStreamResponse(self.serialize_resources_hashes(resources, resource_type.serializer_class)).stream()
+        resp = CSVStreamResponse(self.serialize_resources_hashes(resources, resource_type.serializer_class)).stream()
+        resp.headers["X-Resource-Count"] = str(count)
+        return resp
 
 
 class ServiceMetadataView(
@@ -338,6 +396,7 @@ class ServiceMetadataView(
     # Corresponds to viewset action but given a different name so schema generators are not messed up
     custom_action_label = "service-metadata"
 
+    @extend_schema_if_available(responses={status.HTTP_200_OK: ServiceIndexMetadataSerializer})
     def get(self, request, **kwargs):
         registry = get_registry()
         return Response({"service_id": service_id(), "service_type": registry.api_config.service_type})

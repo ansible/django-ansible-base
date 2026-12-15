@@ -1,9 +1,11 @@
+from __future__ import annotations
+
 import contextlib
 import importlib
 import logging
 import re
 from enum import Enum, auto
-from typing import Any, Iterable, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Iterable, List, Mapping, Optional, Union
 from uuid import uuid4
 
 from django.conf import settings
@@ -11,19 +13,25 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.models import AbstractUser
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import IntegrityError, models
+from django.db.models import Q
 from django.utils.timezone import now
 from django.utils.translation import gettext_lazy as _
 from rest_framework.serializers import DateTimeField
 
 from ansible_base.authentication.models import Authenticator, AuthenticatorMap, AuthenticatorUser
-from ansible_base.authentication.utils.authenticator_map import check_role_type, expand_syntax
+from ansible_base.authentication.utils.authenticator_map import check_role_type, expand_syntax, get_role_definitions_by_name
 from ansible_base.lib.abstract_models import AbstractOrganization, AbstractTeam, CommonModel
 from ansible_base.lib.logging import log_auth_warning
 from ansible_base.lib.utils.apps import is_rbac_installed
 from ansible_base.lib.utils.auth import get_organization_model, get_team_model
 from ansible_base.lib.utils.string import is_empty
+from ansible_base.rbac.remote import get_local_resource_services
+from ansible_base.rbac.sync import maybe_reverse_sync_assignments
 
 from .trigger_definition import TRIGGER_DEFINITION
+
+if TYPE_CHECKING:
+    from ansible_base.rbac.models import RoleTeamAssignment, RoleUserAssignment
 
 logger = logging.getLogger('ansible_base.authentication.utils.claims')
 Organization = get_organization_model()
@@ -35,6 +43,24 @@ class TriggerResult(Enum):
     ALLOW = auto()
     DENY = auto()
     SKIP = auto()
+
+
+def merge_groups_from_claim_sources(groups_claim: str, *claim_sources: Mapping[str, Any] | None) -> list[str]:
+    """Return the ordered, de-duplicated string groups from each claims source."""
+    if not groups_claim:
+        return []
+
+    groups = []
+    seen = set()
+    for source in claim_sources:
+        claim_groups = source.get(groups_claim, []) if source else []
+        if not isinstance(claim_groups, list):
+            continue
+        for group in claim_groups:
+            if isinstance(group, str) and group not in seen:
+                seen.add(group)
+                groups.append(group)
+    return groups
 
 
 def create_claims(authenticator: Authenticator, username: str, attrs: dict, groups: list[str]) -> dict:
@@ -58,13 +84,21 @@ def create_claims(authenticator: Authenticator, username: str, attrs: dict, grou
     # debug tracking ID
     tracking_id = str(uuid4())
 
-    logger.info(f"[{tracking_id}] Creating mapping for user {username} through authenticator {authenticator.name}")
-    logger.debug(f"[{tracking_id}] {username}'s groups: {groups}")
-    logger.debug(f"[{tracking_id}] {username}'s attrs: {attrs}")
+    # Evaluating maps occurs for every successful authentication. Do not emit
+    # routine request activity at INFO or expose claim values in debug logs.
+    logger.debug(f"[{tracking_id}] Evaluating maps for user {username} through authenticator {authenticator.name}")
+    logger.debug(f"[{tracking_id}] {username} has {len(groups)} group(s)")
+    logger.debug(f"[{tracking_id}] {username}'s claim keys: {sorted(attrs)}")
 
     # load the maps (materialize to avoid extra count() query)
     maps = list(AuthenticatorMap.objects.filter(authenticator=authenticator.pk).order_by("order"))
     logger.debug(f"Processing {len(maps)} map(s) for Authenticator ID [{authenticator.pk}] ID [{tracking_id}]")
+
+    # Team/organization/role maps defer their role resolution: they are staged
+    # while triggers are evaluated, then all of their distinct (expanded) role
+    # names are resolved with a single bulk query and the staged actions are
+    # validated and applied in original map order below (AAP-102003).
+    staged_role_maps = []  # (auth_map, has_permission, expanded values) in map order
 
     for auth_map in maps:
         mpk = auth_map.pk
@@ -118,42 +152,59 @@ def create_claims(authenticator: Authenticator, username: str, attrs: dict, grou
 
         rule_responses.append({mpk: has_permission, 'enabled': auth_map.enabled})
 
-        understood_map = False
         if auth_map.map_type == 'allow':
             access_allowed = has_permission
-            understood_map = True
         elif auth_map.map_type == 'is_superuser':
             is_superuser = has_permission
-            understood_map = True
         elif auth_map.map_type in ['team', 'organization', 'role']:
             # These types of maps can have expansions
-            for expanded_values in expand_syntax(attrs, auth_map):
-                expanded_organization = expanded_values.get('organization', None)
-                expanded_team = expanded_values.get('team', None)
-                expanded_role = expanded_values.get('role', None)
+            staged_role_maps.append((auth_map, has_permission, expand_syntax(attrs, auth_map)))
+        else:
+            # An applicable map of an unknown type is processed nowhere else, report it here
+            logger.error(f"[{tracking_id}] Map type {auth_map.map_type} of rule {auth_map.name} does not know how to be processed")
 
-                if (role_errors := check_role_type(map_type=auth_map.map_type, role=expanded_role, team=expanded_team, org=expanded_organization)) != {}:
-                    logger.info(
-                        f"[{tracking_id}] Map type {auth_map.map_type} of rule {auth_map.name} had an invalid role type and will be skipped {role_errors}"
-                    )
-                elif (
-                    auth_map.map_type in ['team', 'role']
-                    and not is_empty(expanded_organization)
-                    and not is_empty(expanded_team)
-                    and not is_empty(expanded_role)
-                ):
-                    if expanded_organization not in org_team_mapping:
-                        org_team_mapping[expanded_organization] = {}
-                    org_team_mapping[expanded_organization][expanded_team] = has_permission
-                    _add_rbac_role_mapping(has_permission, rbac_role_mapping, expanded_role, expanded_organization, expanded_team)
-                    understood_map = True
-                elif auth_map.map_type in ['organization', 'role'] and not is_empty(expanded_organization) and not is_empty(expanded_role):
-                    organization_membership[expanded_organization] = has_permission
-                    _add_rbac_role_mapping(has_permission, rbac_role_mapping, expanded_role, expanded_organization)
-                    understood_map = True
-                elif auth_map.map_type == 'role' and not is_empty(expanded_role) and is_empty(expanded_organization) and is_empty(expanded_team):
-                    _add_rbac_role_mapping(has_permission, rbac_role_mapping, expanded_role)
-                    understood_map = True
+    # Resolve every distinct role name referenced by an applicable map in one
+    # query, content types included so validation below is query-free. Names
+    # that do not resolve are seeded as None. When no role-type map applied,
+    # or RBAC is not installed, nothing is queried at all.
+    role_names = {expanded_values.get('role', None) for _, _, expanded_values_list in staged_role_maps for expanded_values in expanded_values_list}
+    role_definitions = get_role_definitions_by_name(role_names)
+
+    # Validate and apply the staged actions in original map order, keeping the
+    # last-writer-wins semantics for repeated organizations/teams/roles.
+    for auth_map, has_permission, expanded_values_list in staged_role_maps:
+        # A map is understood when at least one of its expansions applies, even
+        # when another expansion was skipped as invalid.
+        understood_map = False
+        for expanded_values in expanded_values_list:
+            expanded_organization = expanded_values.get('organization', None)
+            expanded_team = expanded_values.get('team', None)
+            expanded_role = expanded_values.get('role', None)
+
+            role_errors = check_role_type(
+                map_type=auth_map.map_type,
+                role=expanded_role,
+                team=expanded_team,
+                org=expanded_organization,
+                role_definitions=role_definitions,
+            )
+            if role_errors:
+                logger.info(f"[{tracking_id}] Map type {auth_map.map_type} of rule {auth_map.name} had an invalid role type and will be skipped {role_errors}")
+                continue
+
+            if auth_map.map_type in ['team', 'role'] and not is_empty(expanded_organization) and not is_empty(expanded_team) and not is_empty(expanded_role):
+                if expanded_organization not in org_team_mapping:
+                    org_team_mapping[expanded_organization] = {}
+                org_team_mapping[expanded_organization][expanded_team] = has_permission
+                _add_rbac_role_mapping(has_permission, rbac_role_mapping, expanded_role, expanded_organization, expanded_team)
+                understood_map = True
+            elif auth_map.map_type in ['organization', 'role'] and not is_empty(expanded_organization) and not is_empty(expanded_role):
+                organization_membership[expanded_organization] = has_permission
+                _add_rbac_role_mapping(has_permission, rbac_role_mapping, expanded_role, expanded_organization)
+                understood_map = True
+            elif auth_map.map_type == 'role' and not is_empty(expanded_role) and is_empty(expanded_organization) and is_empty(expanded_team):
+                _add_rbac_role_mapping(has_permission, rbac_role_mapping, expanded_role)
+                understood_map = True
 
         if not understood_map:
             logger.error(f"[{tracking_id}] Map type {auth_map.map_type} of rule {auth_map.name} does not know how to be processed")
@@ -754,7 +805,8 @@ def create_organizations_and_teams(results) -> None:
 class ReconcileUser:
     @classmethod
     def reconcile_user_claims(cls, user: AbstractUser, authenticator_user: AuthenticatorUser) -> None:
-        logger.info("Reconciling user claims")
+        # Reconciliation is normal per-request work, not an operational event.
+        logger.debug("Reconciling user claims")
 
         claims = getattr(user, 'claims', authenticator_user.claims)
 
@@ -777,10 +829,16 @@ class ReconcileUser:
         """
         Processes the user claims (key `rbac_roles`)
         and adds/removes RBAC permissions (a.k.a. role_user_assignments)
+
+        Only global roles and roles on objects in this service are reconciled, so assignments
+        on objects of other services are filtered out in the query and never loaded. The related
+        objects are loaded up front to avoid a query per assignment in cache_existing.
         """
-        # NOTE(cutwater): Here `prefetch_related` is used to prevent N+1 problem when accessing `content_object`
-        #  attribute in `RoleUserAssignmentsCache.cache_existing` method.
-        role_assignments = self.user.role_assignments.prefetch_related('content_object').all()
+        role_assignments = (
+            self.user.role_assignments.filter(Q(content_type__isnull=True) | Q(content_type__service__in=get_local_resource_services()))
+            .select_related('content_type', 'role_definition')
+            .prefetch_related('content_object')
+        )
         self.permissions_cache.cache_existing(role_assignments)
 
         # System roles
@@ -834,6 +892,7 @@ class ReconcileUser:
 
     def apply_permissions(self) -> None:
         """See RoleUserAssignmentsCache for more details."""
+        assignments_to_sync = []
         for role_name, role_permissions in self.permissions_cache.items():
             if not self.permissions_cache.rd_by_name(role_name):
                 # If we failed to load this role for some reason
@@ -842,18 +901,26 @@ class ReconcileUser:
 
             for content_type_id, content_type_permissions in role_permissions.items():
                 for _object_id, object_with_status in content_type_permissions.items():
-                    self._apply_permission(object_with_status, role_name)
+                    assignment = self._apply_permission(object_with_status, role_name)
+                    if assignment is not None:
+                        assignments_to_sync.append(assignment)
 
-    def _apply_permission(self, object_with_status, role_name):
+        if assignments_to_sync:
+            maybe_reverse_sync_assignments(assignments_to_sync)
+
+    def _apply_permission(self, object_with_status, role_name) -> Optional[models.Model]:
+        """Apply one cached permission change and return newly granted assignments."""
         status = object_with_status['status']
         obj = object_with_status['object']
 
         if status == self.permissions_cache.STATUS_ADD:
-            self._give_permission(self.permissions_cache.rd_by_name(role_name), obj)
+            return self._give_permission(self.permissions_cache.rd_by_name(role_name), obj)
         elif status == self.permissions_cache.STATUS_REMOVE:
             self._remove_permission(self.permissions_cache.rd_by_name(role_name), obj)
         elif status == self.permissions_cache.STATUS_EXISTING and self.rebuild_user_permissions:
             self._remove_permission(self.permissions_cache.rd_by_name(role_name), obj)
+
+        return None
 
     @staticmethod
     def _get_orgs_by_name(org_names) -> dict[str, AbstractOrganization]:
@@ -869,7 +936,12 @@ class ReconcileUser:
         teams = Team.objects.filter(organization_id__in=org_ids).order_by()
         return {(team.organization_id, team.name): team for team in teams}
 
-    def _give_permission(self, role_definition: CommonModel, obj: Union[AbstractOrganization, AbstractTeam, None] = None) -> None:
+    def _give_permission(
+        self,
+        role_definition: CommonModel,
+        obj: AbstractOrganization | AbstractTeam | None = None,
+    ) -> RoleUserAssignment | RoleTeamAssignment:
+        """Grant a role to this user and return its assignment for reverse sync."""
         if obj:
             logger.info(
                 _("Assigning role '{rd}' to user '{username}' in '{object}").format(
@@ -880,9 +952,9 @@ class ReconcileUser:
             logger.info(_("Assigning role '{rd}' to user '{username}'").format(rd=role_definition.name, username=self.user.username))
 
         if obj:
-            role_definition.give_permission(self.user, obj)
+            return role_definition.give_permission(self.user, obj)
         else:
-            role_definition.give_global_permission(self.user)
+            return role_definition.give_global_permission(self.user)
 
     def _remove_permission(self, role_definition: CommonModel, obj: Union[AbstractOrganization, AbstractTeam, None] = None) -> None:
         if obj:
@@ -991,30 +1063,17 @@ class RoleUserAssignmentsCache:
         Notes:
             - Caches both global/system roles and local object role assignments
             - Global/system roles have content_type_id=None and object_id=None
-            - Local object roles are cached only if content_type.service is local or "shared"
+            - Assignments on objects of other services must already be filtered out, see manage_permissions
             - Organization/Team roles have specific content_type_id and object_id values
             - All cached assignments are marked with STATUS_EXISTING status
             - Role definitions are also cached separately in self.role_definitions
         """
-        local_resource_prefixes = ["shared"]
-        from ansible_base.rbac.remote import get_local_resource_prefix  # RBAC must be installed to use method
-
-        local_resource_prefixes.append(get_local_resource_prefix())
-
         for role_assignment in role_assignments:
             # Cache role definition
             if (role_definition := self._rd_by_id(role_assignment)) is None:
                 role_definition = role_assignment.role_definition
                 self.role_definitions[role_definition.name] = role_definition
 
-            # Skip role assignments that should not be cached
-            if not (
-                role_assignment.content_type is None  # Global/system roles (e.g., System Auditor)
-                or role_assignment.content_type.service in local_resource_prefixes
-            ):  # Local object roles
-                continue
-
-            # Cache Role User Assignment - only initialize cache key for assignments we're actually caching
             self._init_cache_key(role_definition.name, content_type_id=role_assignment.content_type_id)
 
             # Cache the role assignment

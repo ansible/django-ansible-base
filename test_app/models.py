@@ -25,7 +25,11 @@ from test_app.managers import UserUnmanagedManager
 class Organization(AbstractOrganization):
     class Meta:
         ordering = ['id']
-        permissions = [('member_organization', 'User is member of this organization')]
+        permissions = [
+            ('member_organization', 'User is member of this organization'),
+            ('view_automation_dashboard', 'User can view the automation dashboard for this organization'),
+            ('change_automation_dashboard', 'User can edit the automation dashboard for this organization'),
+        ]
 
     resource = AnsibleResourceField(primary_key_field="id")
 
@@ -423,3 +427,18 @@ class ThingSomeoneOwns(models.Model):
 class ThingSomeoneShares(models.Model):
     owner = models.ManyToManyField(User, related_name="things_i_share")
     thing = models.CharField(max_length=256, null=False)
+
+
+class MetadataTestModel(models.Model):
+    """Minimal model used solely by test_metadata.py to exercise the
+    CleanTextMetadata OPTIONS pipeline with real model-field introspection.
+    Has a CharField (name), a TextField (description), and a SlugField (slug)
+    so the integration test can verify tier 1, tier 2, and excluded-field
+    behavior through DRF's real metadata path."""
+
+    name = models.CharField(max_length=512)
+    description = models.TextField(default='', blank=True)
+    slug = models.SlugField(max_length=128, blank=True, default='')
+
+    class Meta:
+        app_label = 'test_app'

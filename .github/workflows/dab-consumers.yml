@@ -9,7 +9,9 @@ on:
 jobs:
   awx:
     name: AWX
-    runs-on: ubuntu-latest
+    # Pin to 24.04: ubuntu-latest (26.04) ships libxmlsec1 1.3.x / libxml2 2.15.x,
+    # which cannot source-build our UBI9-compatible pins (xmlsec==1.3.13, lxml==5.3.0).
+    runs-on: ubuntu-24.04
     permissions:
       packages: write
       contents: read
@@ -21,7 +23,7 @@ jobs:
           show-progress: false
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
@@ -55,7 +57,7 @@ jobs:
 
   eda-server:
     name: eda-server
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       packages: write
       contents: read
@@ -100,7 +102,7 @@ jobs:
           path: eda-server
           persist-credentials: false
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
@@ -128,7 +130,7 @@ jobs:
       TOX_DOCKER_GATEWAY: "0.0.0.0"
     services:
       redis:
-        image: redis
+        image: 'quay.io/fedora/redis-6:latest'
         ports:
           - 6379:6379
     steps:
@@ -147,7 +149,7 @@ jobs:
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libsasl2-dev libldap2-dev libssl-dev libxmlsec1-dev
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
@@ -184,7 +186,7 @@ jobs:
 
   hub:
     name: hub
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
     steps:
@@ -197,12 +199,17 @@ jobs:
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y libsasl2-dev libldap2-dev libssl-dev gettext
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
       - name: Install tox
         run: pip install --only-binary ':all:' tox==4.53.0
+
+      - name: Preload PostgreSQL image from mirror
+        run: |
+          docker pull mirror.gcr.io/library/postgres:16
+          docker tag mirror.gcr.io/library/postgres:16 postgres:16
 
       - name: Run Hub unit tests
         working-directory: hub

@@ -9,6 +9,9 @@ from django.db import models, transaction
 from django.utils.translation import gettext_lazy as _
 from rest_framework.serializers import ValidationError
 
+from ansible_base.lib.fields import BoundedTextField
+from ansible_base.lib.mssql.bulk import MSSQLSafeManager
+
 from .service_identifier import service_id
 
 if TYPE_CHECKING:
@@ -69,10 +72,14 @@ class ResourceType(models.Model):
 
 
 class Resource(models.Model):
+    # bulk_create(ignore_conflicts=True) in the post-migrate backfill must stay
+    # SQL Server-safe; see ansible_base/lib/mssql/bulk.py
+    objects = MSSQLSafeManager()
+
     content_type = models.ForeignKey(ContentType, on_delete=models.CASCADE, related_name="resources", help_text=_("The content type for this resource."))
 
     # this has to accommodate integer and UUID object IDs
-    object_id = models.TextField(null=False, db_index=True, help_text=_("The object id for this resource."))
+    object_id = BoundedTextField(null=False, db_index=True, sql_server_max_length=64, help_text=_("The object id for this resource."))
     content_object = GenericForeignKey('content_type', 'object_id')
 
     service_id = models.UUIDField(
@@ -87,6 +94,13 @@ class Resource(models.Model):
 
     # human readable name for the resource
     name = models.CharField(max_length=512, null=True, help_text=_("The name of this resource."))
+
+    @classmethod
+    def from_db(cls, db, field_names, values):
+        instance = super().from_db(db, field_names, values)
+        if 'ansible_id' in field_names:
+            instance._loaded_ansible_id = instance.ansible_id
+        return instance
 
     is_partially_migrated = models.BooleanField(
         default=False,
@@ -204,7 +218,7 @@ class Resource(models.Model):
 
             content_object: "ResourceTypeProcessor" = processor(self.content_object)
             with no_reverse_sync():
-                (changed_data, _) = content_object.save(resource_data)
+                changed_data, _ = content_object.save(resource_data)
 
         return changed_data or changed_metadata
 

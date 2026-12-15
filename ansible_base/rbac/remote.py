@@ -21,18 +21,27 @@ This module will be the source of truth for things like the projet name.
 
 
 class StandInPK:
+    UUID_FIELD_TYPES = {'uuid', 'uniqueidentifier', 'char(32)'}
+    # Logical primary-key type strings (as stored in DABContentType.pk_field_type)
+    # that StandInPK represents with an integer field, covering the PostgreSQL,
+    # SQLite and SQL Server spellings of integer primary keys.
+    INTEGER_FIELD_TYPES = {'int', 'integer', 'integer unsigned', 'bigint', 'smallint'}
+
     def __init__(self, ct: models.Model):
         self.pk_field_type = ct.pk_field_type
 
+    def _is_uuid_type(self) -> bool:
+        return str(self.pk_field_type).strip().lower() in self.UUID_FIELD_TYPES
+
     def get_prep_value(self, value: Union[str, int, uuid.UUID]) -> Union[str, int]:
-        if self.pk_field_type == "uuid":
+        if self._is_uuid_type():
             if isinstance(value, uuid.UUID):
                 return str(value)
             return str(uuid.UUID(value))
         return int(value)
 
     def to_python(self, value: Union[str, int, uuid.UUID]) -> Union[int, uuid.UUID]:
-        if self.pk_field_type == "uuid":
+        if self._is_uuid_type():
             if isinstance(value, uuid.UUID):
                 return value
             return uuid.UUID(value)
@@ -40,9 +49,18 @@ class StandInPK:
 
     def django_field(self):
         "This gives a mock Django field like what it mimics"
-        if self.pk_field_type == "uuid":
+        if self._is_uuid_type():
             return models.UUIDField()
         return models.IntegerField()
+
+    def db_type(self, connection):
+        """Return the database-specific type for this primary key field.
+
+        This method is used by get_evaluation_model() to determine which
+        RoleEvaluation model to use (RoleEvaluation for integer PKs,
+        RoleEvaluationUUID for UUID PKs).
+        """
+        return self.django_field().db_type(connection)
 
 
 class StandinMeta:
@@ -61,12 +79,42 @@ class StandinMeta:
         self.pk = StandInPK(ct)
 
 
-class RemoteObject:
+class GenericObject:
+    """A reference to one object by its content type id and primary key, without loading the object.
+
+    object_id must be the model's own primary key type (int or UUID), as given by instance.pk,
+    because callers compare it with evaluation rows and pick the evaluation table by its type.
+
+    In RBAC recompute this names the look-ahead object: the object whose creation started
+    the recompute, which narrows the work to evaluations on that one object.
+    """
+
+    def __init__(self, content_type_id: int, object_id: int | uuid.UUID | str):
+        self.content_type_id = content_type_id
+        self.object_id = object_id
+
+    @property
+    def pk(self):
+        return self.object_id
+
+    def __repr__(self):
+        return f"<{type(self).__name__} ct={self.content_type_id} id={self.object_id}>"
+
+    def __eq__(self, value):
+        if isinstance(value, GenericObject):
+            return bool(self.content_type_id == value.content_type_id and self.pk == value.pk)
+        return super().__eq__(value)
+
+    def __hash__(self):
+        return hash((self.content_type_id, self.pk))
+
+
+class RemoteObject(GenericObject):
     """Placeholder for objects that live in another project."""
 
     def __init__(self, content_type: models.Model, object_id: Union[int, str], parent_reference=None):
+        super().__init__(content_type.id, object_id)
         self.content_type = content_type
-        self.object_id = object_id
         # Since object is remote, we do not have its properties here, so a pointer to the parent can be specified here
         self.parent_reference = parent_reference
         if not hasattr(self, '_meta'):
@@ -84,14 +132,6 @@ class RemoteObject:
 
     def __repr__(self):
         return f"<RemoteObject {self.content_type} id={self.object_id}>"
-
-    def __eq__(self, value):
-        if isinstance(value, RemoteObject):
-            return bool(self.content_type.id == value.content_type.id and self.pk == value.pk)
-        return super().__eq__(value)
-
-    def __hash__(self):
-        return hash((self.content_type.id, self.pk))
 
     @classmethod
     def get_ct_from_type(cls):
@@ -162,6 +202,11 @@ def get_local_resource_prefix() -> str:
     if registry := get_resource_registry():
         return registry.api_config.service_type
     return 'local'
+
+
+def get_local_resource_services() -> tuple[str, str]:
+    """Return service names whose objects exist in this Django process."""
+    return ('shared', get_local_resource_prefix())
 
 
 def get_resource_prefix(model: Union[Type[models.Model], models.Model, Type[RemoteObject], RemoteObject]) -> str:

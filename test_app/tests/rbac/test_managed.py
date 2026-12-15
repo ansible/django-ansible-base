@@ -61,6 +61,13 @@ def test_org_member_includes_view_team():
 
 
 @pytest.mark.django_db
+def test_org_admin_includes_automation_dashboard_permissions(org_admin_rd):
+    """Organization Admin should include the custom organization permissions."""
+    perm_codenames = set(org_admin_rd.permissions.values_list('codename', flat=True))
+    assert {'view_automation_dashboard', 'change_automation_dashboard'} <= perm_codenames
+
+
+@pytest.mark.django_db
 def test_org_member_can_see_teams_in_org(rando, organization, team, org_member_rd):
     """Organization members should be able to view teams within that organization."""
     Team = permission_registry.team_model

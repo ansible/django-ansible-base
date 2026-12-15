@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import logging
 import time
 
 import pytest
@@ -11,6 +12,7 @@ from ansible_base.lib.utils.encryption import ENCRYPTED_STRING
 from ansible_base.lib.utils.hashing import hash_string
 from ansible_base.lib.utils.response import get_relative_url
 from ansible_base.oauth2_provider.models import OAuth2AccessToken, OAuth2RefreshToken
+from ansible_base.oauth2_provider.serializers.application import OAuth2ApplicationSerializer
 
 
 @pytest.mark.django_db
@@ -104,12 +106,13 @@ def test_oauth2_existing_token_enabled_for_external_accounts(
         pytest.param('admin_api_client', 'admin_user', id='admin'),
     ],
 )
-def test_oauth2_pat_create_and_list(request, client_fixture, user_fixture):
+def test_oauth2_pat_create_and_list(request, client_fixture, user_fixture, settings):
     """
     A user can create and list personal access tokens.
     """
     client = request.getfixturevalue(client_fixture)
     user = request.getfixturevalue(user_fixture)
+    settings.allow_local_pat_creation = True
     url = get_relative_url('token-list')
     response = client.post(url, data={'scope': 'read'})
     assert response.status_code == 201
@@ -119,6 +122,32 @@ def test_oauth2_pat_create_and_list(request, client_fixture, user_fixture):
     get_response = client.get(url)
     assert get_response.status_code == 200
     assert len(get_response.data['results']) == 1
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ('allow_local_pat_creation', 'status'),
+    [
+        pytest.param(None, 201, id='default-enabled'),
+        pytest.param(True, 201, id='enabled'),
+        pytest.param(False, 400, id='disabled'),
+    ],
+)
+def test_oauth2_pat_creation_respects_allow_local_pat_creation_setting(user_api_client, user, settings, caplog, allow_local_pat_creation, status):
+    if allow_local_pat_creation is None:
+        if hasattr(settings, 'allow_local_pat_creation'):
+            del settings.allow_local_pat_creation
+    else:
+        settings.allow_local_pat_creation = allow_local_pat_creation
+
+    with caplog.at_level(logging.INFO, logger='ansible_base.auth_audit'):
+        response = user_api_client.post(get_relative_url('token-list'), {'scope': 'read'})
+
+    assert response.status_code == status
+    assert OAuth2AccessToken.objects.count() == int(status == 201)
+    if status == 400:
+        assert response.data['detail'] == 'Local Personal Access Token creation is disabled in the settings, ask your administrator to enable this if needed'
+        assert f"User {user} attempted to create a PAT, but PAT creation is disabled system-wide" in caplog.text
 
 
 @pytest.mark.django_db
@@ -149,10 +178,11 @@ def test_oauth2_pat_creation(oauth2_application_password, user, unauthenticated_
 
 
 @pytest.mark.django_db
-def test_oauth2_pat_creation_no_default_scope(oauth2_application, admin_api_client):
+def test_oauth2_pat_creation_no_default_scope(oauth2_application, admin_api_client, settings):
     """
     Tests that the default scope is overriden
     """
+    settings.allow_local_pat_creation = False
     url = get_relative_url('token-list')
     response = admin_api_client.post(
         url,
@@ -162,6 +192,7 @@ def test_oauth2_pat_creation_no_default_scope(oauth2_application, admin_api_clie
             'application': oauth2_application[0].pk,
         },
     )
+    assert response.status_code == 201
     assert response.data['scope'] == 'read'
 
 
@@ -220,6 +251,39 @@ def test_oauth2_application_token_summary_fields(admin_api_client, oauth2_admin_
     assert response.status_code == 200
     assert response.data['summary_fields']['tokens']['count'] == 1
     assert response.data['summary_fields']['tokens']['results'][0] == {'id': oauth2_admin_access_token[0].pk, 'scope': 'write', 'token': ENCRYPTED_STRING}
+
+
+@pytest.mark.django_db
+def test_oauth2_application_token_summary_limits_sample_but_reports_total_count(admin_api_client, oauth2_application):
+    application = oauth2_application[0]
+    token_url = get_relative_url('token-list')
+
+    for _ in range(11):
+        response = admin_api_client.post(token_url, {'application': application.pk})
+        assert response.status_code == 201, response.data
+
+    response = admin_api_client.get(get_relative_url('application-detail', kwargs={'pk': application.pk}))
+
+    assert response.status_code == 200
+    tokens = response.data['summary_fields']['tokens']
+    assert tokens['count'] == 11
+    assert len(tokens['results']) == 10
+
+
+@pytest.mark.django_db
+def test_oauth2_application_token_summary_count_is_not_multiplied_by_token_filter(admin_api_client, oauth2_application):
+    application = oauth2_application[0]
+    token_url = get_relative_url('token-list')
+
+    for scope in ('read', 'read', 'write'):
+        response = admin_api_client.post(token_url, {'application': application.pk, 'scope': scope})
+        assert response.status_code == 201, response.data
+
+    response = admin_api_client.get(f"{get_relative_url('application-list')}?access_tokens__scope=read")
+
+    assert response.status_code == 200
+    assert len(response.data['results']) == 1
+    assert response.data['results'][0]['summary_fields']['tokens']['count'] == 3
 
 
 @pytest.mark.django_db
@@ -467,3 +531,20 @@ def test_oauth2_token_scope_validator(user_api_client, given, error):
     assert response.status_code == 400 if error else 201
     if error:
         assert error in str(response.data['scope'][0])
+
+
+@pytest.mark.django_db
+def test_oauth2_application_token_summary_fallback(
+    oauth2_application,
+    oauth2_admin_access_token,
+):
+    application = oauth2_application[0]
+
+    summary = OAuth2ApplicationSerializer()._summary_field_tokens(application)
+
+    assert summary['count'] == 1
+    assert summary['results'][0] == {
+        'id': oauth2_admin_access_token[0].pk,
+        'scope': 'write',
+        'token': ENCRYPTED_STRING,
+    }

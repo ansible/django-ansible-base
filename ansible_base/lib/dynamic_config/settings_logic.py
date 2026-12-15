@@ -17,11 +17,15 @@ DEFAULT_SPECTACULAR_SETTINGS = {
     'VERSION': 'v1',
     'SCHEMA_PATH_PREFIX': '/api/v1/',
     'COMPONENT_NO_READ_ONLY_REQUIRED': True,
+    'GET_LIB_DOC_EXCLUDES': 'ansible_base.api_documentation.customizations.get_dab_lib_doc_excludes',
     'PREPROCESSING_HOOKS': [
         'ansible_base.api_documentation.preprocessing_hooks.collect_ai_description_metadata',
     ],
     'POSTPROCESSING_HOOKS': [
         'ansible_base.api_documentation.postprocessing_hooks.add_x_ai_description',
+        # Declares optional CleanText pattern fields in components.schemas (OpenAPI).
+        'ansible_base.api_documentation.clean_text_schema_hooks.inject_clean_text_pattern_components',
+        'ansible_base.lib.utils.schema.deprecated_fields_detail_hook',
     ],
 }
 DEFAULT_ANSIBLE_BASE_AUTH = "ansible_base.authentication.backend.AnsibleBaseAuth"
@@ -81,7 +85,7 @@ def get_mergeable_dab_settings(settings: dict) -> dict:  # NOSONAR
 
     installed_apps: list = copy(settings["INSTALLED_APPS"])
     middleware: list = copy(settings["MIDDLEWARE"])
-    rest_framework: dict = copy(settings["REST_FRAMEWORK"])
+    rest_framework: dict = copy(settings["REST_FRAMEWORK"]) if isinstance(settings["REST_FRAMEWORK"], dict) else {}
 
     oauth2_provider: dict = copy(settings.get("OAUTH2_PROVIDER", {}))
     templates: list = copy(settings.get("TEMPLATES", []))
@@ -131,6 +135,18 @@ def get_mergeable_dab_settings(settings: dict) -> dict:  # NOSONAR
             if key not in spectacular_settings:
                 spectacular_settings[key] = value
 
+        # Ensure these hooks are registered even when a service
+        # overrides POSTPROCESSING_HOOKS (common in Controller/Gateway).
+        _required_hooks = [
+            'ansible_base.api_documentation.clean_text_schema_hooks.inject_clean_text_pattern_components',
+            'ansible_base.lib.utils.schema.deprecated_fields_detail_hook',
+        ]
+        hooks = list(spectacular_settings.get('POSTPROCESSING_HOOKS', []))
+        for hook in _required_hooks:
+            if hook not in hooks:
+                hooks.append(hook)
+        spectacular_settings['POSTPROCESSING_HOOKS'] = hooks
+
     # General, factual, constant of all filters that ansible_base.rest_filters ships
     dab_data['ANSIBLE_BASE_ALL_REST_FILTERS'] = (
         'ansible_base.rest_filters.rest_framework.type_filter_backend.TypeFilterBackend',
@@ -138,6 +154,8 @@ def get_mergeable_dab_settings(settings: dict) -> dict:  # NOSONAR
         'rest_framework.filters.SearchFilter',
         'ansible_base.rest_filters.rest_framework.order_backend.OrderByBackend',
     )
+    rest_framework.setdefault('DEFAULT_METADATA_CLASS', 'ansible_base.lib.metadata.CleanTextMetadata')
+
     if 'ansible_base.rest_filters' in installed_apps:
         rest_framework['DEFAULT_FILTER_BACKENDS'] = dab_data['ANSIBLE_BASE_ALL_REST_FILTERS']
     else:
@@ -166,9 +184,15 @@ def get_mergeable_dab_settings(settings: dict) -> dict:  # NOSONAR
                     middleware.append(mw)
 
         drf_authentication_class = 'ansible_base.authentication.session.SessionAuthentication'
+        bearer_authentication_class = 'ansible_base.authentication.bearer_authentication.BearerAuthentication'
         rest_framework.setdefault('DEFAULT_AUTHENTICATION_CLASSES', [])
         if drf_authentication_class not in rest_framework['DEFAULT_AUTHENTICATION_CLASSES']:
             rest_framework['DEFAULT_AUTHENTICATION_CLASSES'].insert(0, drf_authentication_class)
+        if bearer_authentication_class not in rest_framework['DEFAULT_AUTHENTICATION_CLASSES']:
+            # BearerAuthentication dispatches configured API authenticators and
+            # optionally the local OAuth2 handler when that app is installed.
+            # Keep its predecessor's OAuth2-before-session precedence.
+            rest_framework['DEFAULT_AUTHENTICATION_CLASSES'].insert(0, bearer_authentication_class)
 
         if settings.get('ANSIBLE_BASE_AUTHENTICATOR_CLASS_PREFIXES') is None:
             dab_data['ANSIBLE_BASE_AUTHENTICATOR_CLASS_PREFIXES'] = ["ansible_base.authentication.authenticator_plugins"]
@@ -258,6 +282,7 @@ def get_mergeable_dab_settings(settings: dict) -> dict:  # NOSONAR
         'ANSIBLE_BASE_RBAC_MODEL_REGISTRY': {},
         'ORG_ADMINS_CAN_SEE_ALL_USERS': True,
         'ALLOW_USER_EMAIL_SELF_EDIT': False,
+        'ALLOW_USER_USERNAME_SELF_EDIT': False,
     }
     if DEFAULT_ANSIBLE_BASE_RBAC_APP_NAME in installed_apps:
         for key, value in rbac_defaults.items():
@@ -309,8 +334,11 @@ def get_mergeable_dab_settings(settings: dict) -> dict:  # NOSONAR
         oauth2_provider['ACCESS_TOKEN_MODEL'] = DEFAULT_OAUTH2_ACCESS_TOKEN
 
         rest_framework.setdefault('DEFAULT_AUTHENTICATION_CLASSES', [])
+        # Authentication-enabled applications register BearerAuthentication,
+        # which dispatches both external and local OAuth2 credentials. Deployments
+        # without that app still need the standalone local OAuth2 handler.
         oauth2_authentication_class = 'ansible_base.oauth2_provider.authentication.LoggedOAuth2Authentication'
-        if oauth2_authentication_class not in rest_framework['DEFAULT_AUTHENTICATION_CLASSES']:
+        if 'ansible_base.authentication' not in installed_apps and oauth2_authentication_class not in rest_framework['DEFAULT_AUTHENTICATION_CLASSES']:
             rest_framework['DEFAULT_AUTHENTICATION_CLASSES'].insert(0, oauth2_authentication_class)
 
         # OAuth2 OpenAPI schema settings (only apply when oauth2_provider is installed)

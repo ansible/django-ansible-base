@@ -10,6 +10,11 @@ from ansible_base.resource_registry.models import Resource, ResourceType
 logger = logging.getLogger('ansible_base.serializers')
 
 
+class ServiceIndexMetadataSerializer(serializers.Serializer):
+    service_id = serializers.UUIDField()
+    service_type = serializers.CharField()
+
+
 class ResourceDataField(serializers.JSONField):
     """
     Inspects the content object. If it has a managed serializer,
@@ -161,6 +166,12 @@ class BulkResourceUpdateItemSerializer(serializers.Serializer):
                 "At least one update field is required (new_service_id, new_ansible_id, is_partially_migrated, or resource_data)."
             )
         return attrs
+
+
+class BulkResourceUpdateRequestSerializer(serializers.Serializer):
+    """Envelope serializer for the bulk resource update request."""
+
+    items = BulkResourceUpdateItemSerializer(many=True)
 
 
 class UserAuthenticationSerializer(serializers.Serializer):

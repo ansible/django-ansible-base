@@ -1,4 +1,5 @@
 import logging
+import time
 from unittest import mock
 
 import pytest
@@ -12,12 +13,73 @@ from test_app.models import City, Organization, User
 @pytest.fixture
 def enable_validation(settings):
     settings.ENHANCED_INPUT_VALIDATION_ENABLED = True
+    yield
+    settings.ENHANCED_INPUT_VALIDATION_ENABLED = False
 
 
 class OrgSerializer(CleanTextMixin, serializers.ModelSerializer):
     class Meta:
         model = Organization
         fields = ['name', 'description', 'extra_field']
+
+
+class OrgSerializerDescriptionNoTrim(CleanTextMixin, serializers.ModelSerializer):
+    class Meta:
+        model = Organization
+        fields = ['name', 'description']
+        extra_kwargs = {'description': {'trim_whitespace': False}}
+
+
+class OrgSerializerDescriptionRenamed(CleanTextMixin, serializers.ModelSerializer):
+    description_input = serializers.CharField(source='description')
+
+    class Meta:
+        model = Organization
+        fields = ['name', 'description_input']
+
+
+class OrgSerializerDescriptionRenamedNoTrim(CleanTextMixin, serializers.ModelSerializer):
+    description_input = serializers.CharField(source='description', trim_whitespace=False)
+
+    class Meta:
+        model = Organization
+        fields = ['name', 'description_input']
+
+
+class OrgSerializerDescriptionSourceConflict(CleanTextMixin, serializers.ModelSerializer):
+    """Same-named field sources elsewhere; model description comes from description_input."""
+
+    description = serializers.CharField(
+        source='extra_field',
+        trim_whitespace=True,
+        required=False,
+        allow_blank=True,
+    )
+    description_input = serializers.CharField(source='description', trim_whitespace=False)
+
+    class Meta:
+        model = Organization
+        fields = ['name', 'description', 'description_input']
+
+
+class OrgSerializerWithStarSourceField(CleanTextMixin, serializers.ModelSerializer):
+    """Mirrors NamespaceSerializer's related_fields source='*' alongside description."""
+
+    related_fields = serializers.JSONField(source='*', required=False)
+
+    class Meta:
+        model = Organization
+        fields = ['name', 'description', 'related_fields']
+
+
+class OrgSerializerDescriptionBoundElsewhere(CleanTextMixin, serializers.ModelSerializer):
+    """Same-named serializer field sources a different model attribute."""
+
+    description = serializers.CharField(source='extra_field', required=False, allow_blank=True)
+
+    class Meta:
+        model = Organization
+        fields = ['name', 'description']
 
 
 class OrgSerializerWithExclusions(CleanTextMixin, serializers.ModelSerializer):
@@ -180,6 +242,97 @@ class TestCleanTextMixinGrandfathering:
         serializer = OrgSerializer(org, data=data)
         serializer.is_valid()
         assert 'name' not in serializer.errors
+
+    @pytest.mark.django_db
+    @pytest.mark.parametrize(
+        'stored',
+        [
+            'Legacy <b>bold</b>\n',
+            ' Legacy <b>bold</b>',
+            '\nLegacy <b>bold</b>\n',
+        ],
+    )
+    def test_grandfather_ignores_leading_trailing_whitespace_mismatch(self, stored):
+        """ORM-seeded leading/trailing whitespace must grandfather after DRF trim_whitespace."""
+        org = Organization.objects.create(name='Org', description=stored)
+        data = {'name': 'Org', 'description': 'Legacy <b>bold</b>'}
+        serializer = OrgSerializer(org, data=data)
+        assert serializer.is_valid(), serializer.errors
+
+    @pytest.mark.django_db
+    def test_grandfather_whitespace_trim_does_not_hide_real_changes(self):
+        org = Organization.objects.create(name='Org', description='Legacy <b>bold</b>\n')
+        data = {'name': 'Org', 'description': 'Legacy <b>bold</b> extra'}
+        serializer = OrgSerializer(org, data=data)
+        assert not serializer.is_valid()
+        assert 'description' in serializer.errors
+
+    @pytest.mark.django_db
+    def test_grandfather_respects_trim_whitespace_false(self):
+        """Whitespace-only deltas must not grandfather when trim_whitespace is off."""
+        org = Organization.objects.create(name='Org', description='$(dangerous)')
+        data = {'name': 'Org', 'description': '$(dangerous) '}
+        serializer = OrgSerializerDescriptionNoTrim(org, data=data)
+        assert not serializer.is_valid()
+        assert 'description' in serializer.errors
+
+    @pytest.mark.django_db
+    def test_grandfather_trim_via_renamed_source_field(self):
+        org = Organization.objects.create(name='Org', description='Legacy <b>bold</b>\n')
+        data = {'name': 'Org', 'description_input': 'Legacy <b>bold</b>'}
+        serializer = OrgSerializerDescriptionRenamed(org, data=data)
+        assert serializer.is_valid(), serializer.errors
+
+    @pytest.mark.django_db
+    def test_renamed_source_respects_trim_whitespace_false(self):
+        org = Organization.objects.create(name='Org', description='$(dangerous)')
+        data = {'name': 'Org', 'description_input': '$(dangerous) '}
+        serializer = OrgSerializerDescriptionRenamedNoTrim(org, data=data)
+        assert not serializer.is_valid()
+        assert 'description_input' in serializer.errors
+
+    @pytest.mark.django_db
+    def test_source_binding_wins_over_same_named_serializer_field(self):
+        org = Organization.objects.create(name='Org', description='$(dangerous)')
+        data = {'name': 'Org', 'description_input': '$(dangerous) '}
+        serializer = OrgSerializerDescriptionSourceConflict(org, data=data)
+        assert not serializer.is_valid()
+        assert 'description_input' in serializer.errors
+
+    @pytest.mark.django_db
+    def test_changed_description_rejected_with_star_source_field_present(self):
+        org = Organization.objects.create(name='Org', description='Legacy <b>bold</b>\n')
+        data = {'description': 'Legacy <b>bold</b> changed'}
+        serializer = OrgSerializerWithStarSourceField(org, data=data, partial=True)
+        assert not serializer.is_valid()
+        assert 'description' in serializer.errors
+
+    @pytest.mark.django_db
+    def test_renamed_description_input_rejects_changed_html_on_update(self):
+        org = Organization.objects.create(name='Org', description='Legacy <b>bold</b>\n')
+        data = {'description_input': 'Legacy <b>bold</b> changed'}
+        serializer = OrgSerializerDescriptionRenamed(org, data=data, partial=True)
+        assert not serializer.is_valid()
+        assert 'description_input' in serializer.errors
+
+    @pytest.mark.django_db
+    def test_model_description_validated_when_serializer_field_sources_elsewhere(self):
+        org = Organization.objects.create(name='Org', description='safe')
+        data = {'description': '<script>evil</script>'}
+        serializer = OrgSerializerDescriptionBoundElsewhere(org, data=data, partial=True)
+        assert not serializer.is_valid()
+        assert 'description' in serializer.errors
+
+    def test_strings_equal_for_grandfather_trim_skips_non_string_types(self):
+        assert not CleanTextMixin._strings_equal_for_grandfather('text', 1, trim_whitespace=True)
+        assert not CleanTextMixin._strings_equal_for_grandfather(1, 'text', trim_whitespace=True)
+
+    def test_field_lookup_helpers_for_misbound_same_named_field(self):
+        serializer = OrgSerializerDescriptionBoundElsewhere()
+        assert serializer._serializer_field_for_model_attr('description') is None
+        assert serializer._serializer_field_for_model_attr('extra_field') is serializer.fields['description']
+        assert serializer._validation_error_key_for_model_attr('description') == 'description'
+        assert not serializer._serializer_field_trims_whitespace('description')
 
 
 @pytest.mark.usefixtures('enable_validation')
@@ -1000,3 +1153,87 @@ class TestCleanTextMixinUnexpectedErrors:
             serializer = CitySerializer(data=data)
             assert serializer.is_valid(), serializer.errors
         assert any('Unexpected error validating JSON key' in r.message for r in caplog.records)
+
+
+@pytest.mark.usefixtures('enable_validation')
+class TestCleanTextMixinPerformance:
+    """Wall-clock regression guards for CleanTextMixin.validate().
+
+    These are not micro-benchmarks or security tests -- they exist to catch a
+    future change that accidentally makes validation non-linear (e.g. an added
+    per-call query, a list-based membership check replacing a frozenset, or a
+    quadratic traversal), before it becomes a production latency problem on
+    large real-world payloads. Thresholds are deliberately generous (order of
+    magnitude, not tight) to avoid CI flakiness.
+    """
+
+    @pytest.mark.django_db
+    def test_repeated_validate_calls_stay_cheap(self):
+        """Per-call overhead (e.g. _classify_fields' model introspection) should not
+        grow or spike across many repeated calls on the same serializer shape."""
+        data = {'name': 'Org', 'description': 'A perfectly ordinary description.', 'extra_field': 'nothing unusual here'}
+
+        start = time.perf_counter()
+        for _ in range(1000):
+            serializer = OrgSerializer(data=data)
+            assert serializer.is_valid(), serializer.errors
+        elapsed = time.perf_counter() - start
+
+        assert elapsed < 5.0, f"1000 validate() calls took {elapsed:.2f}s -- expected well under 5s"
+
+    @staticmethod
+    def _average_duration(make_serializer, iterations):
+        """Return the average wall-clock time of one is_valid() call, over enough
+        iterations that the result isn't dominated by timer-resolution noise.
+
+        Runs one untimed warmup call first so one-time costs (e.g. Django model
+        metadata caching) don't get attributed to whichever measurement happens
+        to run first, which would otherwise skew a small-vs-large comparison.
+        """
+        warmup = make_serializer()
+        assert warmup.is_valid(), warmup.errors
+
+        start = time.perf_counter()
+        for _ in range(iterations):
+            serializer = make_serializer()
+            assert serializer.is_valid(), serializer.errors
+        return (time.perf_counter() - start) / iterations
+
+    @pytest.mark.django_db
+    def test_large_realistic_json_payload_scales_linearly(self):
+        """A JSONField shaped like real-world extra_vars/inputs data (hundreds of
+        string values spread across nested dicts and lists) should validate in
+        roughly linear time, not blow up quadratically."""
+
+        def build_payload(width):
+            """Build an extra_vars-shaped JSON payload with `width` host entries."""
+            return {'hosts': [{'name': f'host-{i}', 'vars': {'ansible_user': 'deploy', 'note': f'entry number {i}'}} for i in range(width)]}
+
+        small_data = {'name': 'TestCity', 'extra_data': build_payload(50)}
+        large_data = {'name': 'TestCity', 'extra_data': build_payload(500)}
+
+        small_avg = self._average_duration(lambda: CitySerializer(data=small_data), iterations=50)
+        large_avg = self._average_duration(lambda: CitySerializer(data=large_data), iterations=20)
+
+        assert large_avg < 3.0, f"Large JSON payload (500 entries) took {large_avg:.4f}s/call -- expected well under 3s"
+        # A 10x increase in entry count should not translate into a wildly super-linear
+        # (e.g. quadratic) increase in validation time. Generous multiplier to avoid flakiness.
+        # No absolute floor here: with averaged, stable per-call timings a floor would mask
+        # a real regression that stays under the absolute cap above.
+        assert (
+            large_avg < small_avg * 30
+        ), f"Validation time grew disproportionately with payload size (50 entries: {small_avg:.6f}s/call, 500 entries: {large_avg:.6f}s/call)"
+
+    @pytest.mark.django_db
+    def test_long_single_text_field_scales_linearly(self):
+        """A single large free-text field (unbounded length, unlike name fields)
+        should validate in roughly linear time as it grows."""
+        short_text = 'This is a perfectly ordinary sentence. ' * 50  # ~2KB
+        long_text = 'This is a perfectly ordinary sentence. ' * 2500  # ~100KB
+
+        short_avg = self._average_duration(lambda: OrgSerializer(data={'name': 'Org', 'description': short_text}), iterations=50)
+        long_avg = self._average_duration(lambda: OrgSerializer(data={'name': 'Org', 'description': long_text}), iterations=20)
+
+        assert long_avg < 2.0, f"100KB description took {long_avg:.4f}s/call -- expected well under 2s"
+        # No absolute floor here, for the same reason as above.
+        assert long_avg < short_avg * 100, f"Validation time grew disproportionately with text length (2KB: {short_avg:.6f}s/call, 100KB: {long_avg:.6f}s/call)"

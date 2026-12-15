@@ -3,10 +3,12 @@ import logging
 from unittest import mock
 
 import pytest
-from django.db import connection
 
 from ansible_base.authentication.models import AuthenticatorMap, AuthenticatorUser
 from ansible_base.authentication.utils import claims
+from ansible_base.lib.utils.auth import get_organization_model
+from ansible_base.rbac import permission_registry
+from ansible_base.rbac.models import RoleDefinition
 from test_app.tests.authentication.conftest import ORG_ADMIN_ROLE_NAME, ORG_MEMBER_ROLE_NAME, SYSTEM_ROLE_NAME, TEAM_ADMIN_ROLE_NAME, TEAM_MEMBER_ROLE_NAME
 
 
@@ -257,9 +259,9 @@ def test_create_claims_single_map_acl(
     assert res["is_superuser"] == exp_is_superuser
     assert res["claims"] == exp_claims
 
-    if connection.vendor == 'postgresql' and local_authenticator_map.id != 1:
+    if local_authenticator_map.id != 1:
         # All of the test cases define exp_last_login_results with ID 1.
-        # But if we are running in postgres we will get sequential IDs back.
+        # But we may get sequential IDs (especially on PostgreSQL and MS SQL Server).
         # So we need to massage the exp_last_login_results to have the correct ID
         exp_last_login_map_results[0][local_authenticator_map.id] = exp_last_login_map_results[0][1]
         del exp_last_login_map_results[0][1]
@@ -2245,12 +2247,8 @@ class TestRoleUserAssignmentsCache:
         content_obj.id = 100
         return content_obj
 
-    def create_mock_role_assignment(
-        self, role_definition=None, content_type_id=None, object_id=None, content_object=None, role_definition_id=None, content_type_service=None
-    ):
+    def create_mock_role_assignment(self, role_definition=None, content_type_id=None, object_id=None, content_object=None, role_definition_id=None):
         """Helper to create a mock role assignment"""
-        from ansible_base.rbac.remote import get_local_resource_prefix
-
         assignment = mock.Mock()
         assignment.role_definition = role_definition
         assignment.content_type_id = content_type_id
@@ -2258,13 +2256,7 @@ class TestRoleUserAssignmentsCache:
         assignment.content_object = content_object
         assignment.role_definition_id = role_definition_id or (role_definition.id if role_definition else 1)
 
-        # Set up content_type mock for local role assignment filtering
-        if content_type_id is None:
-            assignment.content_type = None
-        else:
-            content_type_mock = mock.Mock()
-            content_type_mock.service = content_type_service or get_local_resource_prefix()  # Default to local for caching
-            assignment.content_type = content_type_mock
+        assignment.content_type = None if content_type_id is None else mock.Mock()
 
         return assignment
 
@@ -2458,10 +2450,8 @@ class TestRefactoredCacheExisting:
         role_def.id = 1
         return role_def
 
-    def create_mock_role_assignment(self, role_definition=None, content_type_id=None, object_id=None, content_object=None, content_type_service=None):
+    def create_mock_role_assignment(self, role_definition=None, content_type_id=None, object_id=None, content_object=None):
         """Helper to create a mock role assignment"""
-        from ansible_base.rbac.remote import get_local_resource_prefix
-
         assignment = mock.Mock()
         assignment.role_definition = role_definition
         assignment.content_type_id = content_type_id
@@ -2469,62 +2459,9 @@ class TestRefactoredCacheExisting:
         assignment.content_object = content_object
         assignment.role_definition_id = role_definition.id if role_definition else 1
 
-        # Set up content_type mock for service filtering
-        if content_type_id is None:
-            assignment.content_type = None
-        else:
-            content_type_mock = mock.Mock()
-            content_type_mock.service = content_type_service or get_local_resource_prefix()
-            assignment.content_type = content_type_mock
+        assignment.content_type = None if content_type_id is None else mock.Mock()
 
         return assignment
-
-    @pytest.mark.parametrize(
-        "content_type_id, object_id, service_type, should_be_cached, test_description",
-        [
-            pytest.param(None, None, None, True, "global role", id="global_role"),
-            pytest.param(10, 100, "local", True, "local service role", id="local_service"),
-            pytest.param(20, 200, "shared", True, "shared service role", id="shared_service"),
-            pytest.param(30, 300, "remote-service", False, "remote service role", id="remote_service"),
-            pytest.param(40, 400, "external-api", False, "external API service role", id="external_service"),
-        ],
-    )
-    def test_cache_existing_with_service_filtering(
-        self, cache_instance, mock_role_definition, content_type_id, object_id, service_type, should_be_cached, test_description
-    ):
-        """Test that cache_existing properly filters roles based on service type"""
-        from ansible_base.rbac.remote import get_local_resource_prefix
-
-        # Handle special case for local service
-        if service_type == "local":
-            service_type = get_local_resource_prefix()
-
-        assignment = self.create_mock_role_assignment(
-            role_definition=mock_role_definition,
-            content_type_id=content_type_id,
-            object_id=object_id,
-            content_object=mock.Mock() if content_type_id is not None else None,
-            content_type_service=service_type,
-        )
-
-        cache_instance.cache_existing([assignment])
-
-        # Verify cache behavior based on expectation
-        if should_be_cached:
-            assert "Test Role" in cache_instance.cache
-            assert content_type_id in cache_instance.cache["Test Role"]
-            assert object_id in cache_instance.cache["Test Role"][content_type_id]
-
-            cached_entry = cache_instance.cache["Test Role"][content_type_id][object_id]
-            assert cached_entry['status'] == cache_instance.STATUS_EXISTING
-            if content_type_id is None:
-                assert cached_entry['object'] is None
-            else:
-                assert cached_entry['object'] is not None
-        else:
-            # For roles that shouldn't be cached, verify they're not in the cache
-            if "Test Role" in cache_instance.cache:
-                assert content_type_id not in cache_instance.cache["Test Role"]
 
     @pytest.mark.parametrize(
         "content_type_id, object_id, expected_content_type_key, expected_object_key, has_content_object, test_description",
@@ -2598,77 +2535,6 @@ class TestRefactoredCacheExisting:
         if "Test Role" in cache_instance.cache and 10 in cache_instance.cache["Test Role"]:
             # The cache key structure exists but no object should be cached
             assert len(cache_instance.cache["Test Role"][10]) == 0
-
-    @pytest.mark.parametrize(
-        "assignments_config, expected_cached_content_types, expected_skipped_content_types",
-        [
-            pytest.param(
-                [
-                    {"content_type_id": 10, "object_id": 100, "service": "remote-service", "should_cache": False},
-                    {"content_type_id": None, "object_id": None, "service": None, "should_cache": True},
-                ],
-                [None],  # Only global role should be cached
-                [10],  # Remote service role should be skipped
-                id="skip_remote_cache_global",
-            ),
-            pytest.param(
-                [
-                    {"content_type_id": 10, "object_id": 100, "service": "local", "should_cache": True},
-                    {"content_type_id": 20, "object_id": 200, "service": "external", "should_cache": False},
-                    {"content_type_id": 30, "object_id": 300, "service": "shared", "should_cache": True},
-                ],
-                [10, 30],  # Local and shared should be cached
-                [20],  # External should be skipped
-                id="mixed_services",
-            ),
-            pytest.param(
-                [
-                    {"content_type_id": 10, "object_id": 100, "service": "remote-1", "should_cache": False},
-                    {"content_type_id": 20, "object_id": 200, "service": "remote-2", "should_cache": False},
-                ],
-                [],  # Nothing should be cached
-                [10, 20],  # All remote services should be skipped
-                id="all_remote_services",
-            ),
-        ],
-    )
-    def test_cache_existing_early_return_pattern(
-        self, cache_instance, mock_role_definition, assignments_config, expected_cached_content_types, expected_skipped_content_types
-    ):
-        """Test that cache_existing uses early return pattern correctly with various service combinations"""
-        from ansible_base.rbac.remote import get_local_resource_prefix
-
-        assignments = []
-        for config in assignments_config:
-            service = config["service"]
-            if service == "local":
-                service = get_local_resource_prefix()
-
-            assignment = self.create_mock_role_assignment(
-                role_definition=mock_role_definition,
-                content_type_id=config["content_type_id"],
-                object_id=config["object_id"],
-                content_object=mock.Mock() if config["content_type_id"] is not None else None,
-                content_type_service=service,
-            )
-            assignments.append(assignment)
-
-        cache_instance.cache_existing(assignments)
-
-        # Verify expected cached content types
-        if expected_cached_content_types:
-            assert "Test Role" in cache_instance.cache
-            for content_type_id in expected_cached_content_types:
-                assert content_type_id in cache_instance.cache["Test Role"]
-        else:
-            # If nothing should be cached, the role might not even exist in cache
-            if "Test Role" in cache_instance.cache:
-                assert len(cache_instance.cache["Test Role"]) == 0
-
-        # Verify expected skipped content types
-        if "Test Role" in cache_instance.cache:
-            for content_type_id in expected_skipped_content_types:
-                assert content_type_id not in cache_instance.cache["Test Role"]
 
 
 # --- AAP-45394 regression tests ---
@@ -3118,3 +2984,111 @@ class TestCreateClaimsQueryCount:
 
         with django_assert_num_queries(1):
             claims.create_claims(local_authenticator, 'testuser', {'email': 'test@example.com'}, [])
+
+    @pytest.mark.parametrize('num_maps', [10, 50])
+    def test_many_org_maps_query_count(self, num_maps, local_authenticator, org_admin_rd, django_assert_num_queries):
+        """create_claims must not issue N+1 queries for N organization maps (AAP-102003).
+
+        Mirrors the gateway scale scenario: 90% never-triggered maps, 10% always,
+        all referencing the same role name. Every distinct role name (here just
+        one) must be resolved by a single bulk lookup instead of one
+        RoleDefinition query per map. The claims are asserted as well, so the
+        test can not pass via maps silently skipped as invalid.
+        """
+        for i in range(num_maps):
+            AuthenticatorMap.objects.create(
+                name=f'org-map-{i}',
+                authenticator=local_authenticator,
+                map_type='organization',
+                role=ORG_ADMIN_ROLE_NAME,
+                organization=f'Basic Org {i}',
+                triggers={'never': {}} if i < round(num_maps * 0.9) else {'always': {}},
+                order=i,
+            )
+
+        with django_assert_num_queries(2):  # maps + one bulk RoleDefinition lookup
+            results = claims.create_claims(local_authenticator, 'testuser', {}, [])
+
+        # The applicable maps must have actually applied, not skipped
+        org = f'Basic Org {num_maps - 1}'
+        assert results['claims']['organization_membership'][org] is True
+        assert results['claims']['rbac_roles']['organizations'][org]['roles'][ORG_ADMIN_ROLE_NAME] is True
+
+    @pytest.mark.parametrize('num_maps', [10, 50])
+    def test_many_org_maps_distinct_roles_query_count(self, num_maps, local_authenticator, django_assert_num_queries):
+        """create_claims must not issue N+1 queries for N distinct role names (AAP-102003).
+
+        Unlike test_many_org_maps_query_count each applicable map resolves to a
+        different role, so name-based caching cannot cap the queries: all
+        distinct role names must be resolved by one bulk lookup (with their
+        content types) for the query count to stay flat as the number of
+        distinct roles grows. The claims are asserted as well, so the test can
+        not pass via maps silently skipped as invalid.
+        """
+        org_ct = permission_registry.content_type_model.objects.get_for_model(get_organization_model())
+        for i in range(num_maps):
+            RoleDefinition.objects.create(name=f'{ORG_ADMIN_ROLE_NAME} {i}', content_type=org_ct)
+            AuthenticatorMap.objects.create(
+                name=f'org-map-distinct-{i}',
+                authenticator=local_authenticator,
+                map_type='organization',
+                role=f'{ORG_ADMIN_ROLE_NAME} {i}',
+                organization=f'Distinct Org {i}',
+                triggers={'never': {}} if i < round(num_maps * 0.9) else {'always': {}},
+                order=i,
+            )
+
+        with django_assert_num_queries(2):  # maps + one bulk RoleDefinition lookup
+            results = claims.create_claims(local_authenticator, 'testuser', {}, [])
+
+        applicable = range(round(num_maps * 0.9), num_maps)
+        denied = range(round(num_maps * 0.9))
+        for i in applicable:
+            org = f'Distinct Org {i}'
+            role = f'{ORG_ADMIN_ROLE_NAME} {i}'
+            assert results['claims']['organization_membership'][org] is True
+            assert results['claims']['rbac_roles']['organizations'][org]['roles'][role] is True
+        # The never-triggered maps apply as denials, not silently nothing
+        for i in denied:
+            org = f'Distinct Org {i}'
+            assert results['claims']['organization_membership'][org] is False
+            assert results['claims']['rbac_roles']['organizations'][org]['roles'][f'{ORG_ADMIN_ROLE_NAME} {i}'] is False
+
+    @pytest.mark.parametrize('num_dynamic_roles', [5, 20])
+    def test_dynamic_expanded_roles_query_count(self, num_dynamic_roles, local_authenticator, django_assert_num_queries):
+        """Dynamically expanded role names must be bulk-loaded, in expansion order (AAP-102003).
+
+        The maps do not carry static role names: each resolves its role from the
+        user's attributes at evaluation time ({% for_attr_value %}), so the set of
+        distinct names is only known after expansion. This is the central case
+        that motivates the staged flow: every dynamically resolved name must go
+        through the single bulk lookup, and the expansions must be applied in
+        their original order.
+        """
+        org_ct = permission_registry.content_type_model.objects.get_for_model(get_organization_model())
+        dynamic_role_names = [f'{ORG_ADMIN_ROLE_NAME} dynamic {i}' for i in range(num_dynamic_roles)]
+        for name in dynamic_role_names:
+            RoleDefinition.objects.create(name=name, content_type=org_ct)
+
+        for i in range(3):
+            AuthenticatorMap.objects.create(
+                name=f'org-map-dynamic-{i}',
+                authenticator=local_authenticator,
+                map_type='organization',
+                role='{% for_attr_value(user_roles) %}',
+                organization=f'Dynamic Org {i}',
+                triggers={'always': {}},
+                order=i,
+            )
+
+        attrs = {'user_roles': list(dynamic_role_names)}
+
+        with django_assert_num_queries(2):  # maps + one bulk RoleDefinition lookup
+            results = claims.create_claims(local_authenticator, 'testuser', attrs, [])
+
+        for i in range(3):
+            org = f'Dynamic Org {i}'
+            assert results['claims']['organization_membership'][org] is True
+            # No expansion overwrote another (distinct roles), so the insertion
+            # order of the roles mapping is the original application order.
+            assert list(results['claims']['rbac_roles']['organizations'][org]['roles']) == dynamic_role_names

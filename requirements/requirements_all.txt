@@ -7,6 +7,10 @@ attrs==25.4.0
     # via
     #   jsonschema
     #   referencing
+azure-core==1.41.0
+    # via azure-identity
+azure-identity==1.27.0
+    # via mssql-python
 certifi==2025.11.12
     # via requests
 cffi==2.0.0
@@ -15,10 +19,14 @@ channels==4.3.2
     # via -r requirements/requirements_channels.in
 charset-normalizer==3.4.4
     # via requests
-cryptography==46.0.5
+cryptography==50.0.2
     # via
     #   -r requirements/requirements.in
+    #   -r requirements/requirements_authentication.in
+    #   azure-identity
     #   jwcrypto
+    #   msal
+    #   pyjwt
     #   social-auth-core
 defusedxml==0.8.0rc2
     # via
@@ -35,6 +43,7 @@ django==5.2.9
     #   django-redis
     #   djangorestframework
     #   drf-spectacular
+    #   mssql-django
     #   social-auth-app-django
 django-auth-ldap==5.2.0
     # via -r requirements/requirements_authentication.in
@@ -46,7 +55,7 @@ django-oauth-toolkit==2.3.0
     # via -r requirements/requirements_oauth2_provider.in
 django-redis==6.0.0
     # via -r requirements/requirements_redis_client.in
-djangorestframework==3.15.2
+djangorestframework==3.18.3
     # via
     #   -r requirements/requirements.in
     #   drf-spectacular
@@ -83,12 +92,27 @@ lxml==5.3.0
     #   -r requirements/requirements_authentication.in
     #   python3-saml
     #   xmlsec
+msal==1.39.0
+    # via
+    #   azure-identity
+    #   msal-extensions
+msal-extensions==1.3.1
+    # via azure-identity
+mssql-django==2.0.0
+    # via -r requirements/requirements_mssql.in
+mssql-python==1.17.0
+    # via mssql-django
+mssql-python-odbc==18.6.2.2
+    # via mssql-python
+mssql-python-rs==0.4.0
+    # via mssql-python
 netaddr==1.3.0
     # via pyrad
 nh3==0.3.6
     # via -r requirements/requirements.in
-oauthlib==3.3.1
+oauthlib==4.0.1
     # via
+    #   -r requirements/requirements_oauth2_provider.in
     #   django-oauth-toolkit
     #   requests-oauthlib
     #   social-auth-core
@@ -167,19 +191,25 @@ protobuf==6.33.6
     # via
     #   googleapis-common-protos
     #   opentelemetry-proto
-pyasn1==0.6.1
+pyasn1==0.6.5
     # via
+    #   -r requirements/requirements_authentication.in
     #   pyasn1-modules
     #   python-ldap
 pyasn1-modules==0.4.2
     # via python-ldap
 pycparser==2.23
     # via cffi
-pyjwt==2.10.1
+pyjwt[crypto]==2.15.1
     # via
     #   -r requirements/requirements_jwt_consumer.in
     #   -r requirements/requirements_resource_registry.in
+    #   msal
     #   social-auth-core
+pyodbc==5.4.0
+    # via
+    #   -r requirements/requirements_mssql.in
+    #   mssql-django
 pyrad==2.4
     # via -r requirements/requirements_authentication.in
 python-ldap==3.4.5
@@ -196,18 +226,20 @@ redis==7.4.0
     # via
     #   -r requirements/requirements_redis_client.in
     #   django-redis
-regex==2026.7.19
-    # via -r requirements/requirements.in
 referencing==0.36.2
     # via
     #   -r requirements/requirements_api_documentation.in
     #   jsonschema
     #   jsonschema-specifications
-requests==2.32.5
+regex==2026.7.19
+    # via -r requirements/requirements.in
+requests==2.34.2
     # via
     #   -r requirements/requirements_jwt_consumer.in
     #   -r requirements/requirements_resource_registry.in
+    #   azure-core
     #   django-oauth-toolkit
+    #   msal
     #   requests-oauthlib
     #   social-auth-core
 requests-oauthlib==2.0.0
@@ -222,7 +254,7 @@ six==1.17.0
     #   tacacs-plus
 social-auth-app-django==5.4.1
     # via -r requirements/requirements_authentication.in
-social-auth-core==4.5.4
+social-auth-core==5.1.1
     # via
     #   -r requirements/requirements_authentication.in
     #   social-auth-app-django
@@ -236,6 +268,8 @@ tacacs-plus==2.6
     # via -r requirements/requirements_authentication.in
 typing-extensions==4.15.0
     # via
+    #   azure-core
+    #   azure-identity
     #   grpcio
     #   jwcrypto
     #   opentelemetry-api
@@ -243,6 +277,8 @@ typing-extensions==4.15.0
     #   opentelemetry-sdk
     #   opentelemetry-semantic-conventions
     #   referencing
+tzdata==2026.6
+    # via mssql-django
 uritemplate==4.2.0
     # via drf-spectacular
 urllib3==2.6.1
