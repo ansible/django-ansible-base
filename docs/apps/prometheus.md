@@ -80,7 +80,7 @@ Any [DRF permission class](https://www.django-rest-framework.org/api-guide/permi
 
 | Parameter | Example | Effect |
 |---|---|---|
-| `metric` | `?metric=django_http` | Return only metric families whose `# HELP` line contains the given string |
+| `metric` | `?metric=django_http` | Return only metric families whose name contains the given string, including families without `HELP` or `TYPE` metadata |
 
 ```bash
 # Only HTTP request metrics

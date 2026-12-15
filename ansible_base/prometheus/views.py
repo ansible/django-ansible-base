@@ -11,10 +11,13 @@ MetricsView is a DRF APIView that:
 
 import logging
 import os
+import re
+from io import StringIO
 
 from django.conf import settings
 from django.utils.module_loading import import_string
 from prometheus_client import REGISTRY, generate_latest
+from prometheus_client.parser import text_string_to_metric_families
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -22,6 +25,13 @@ from .registry import isolated_registry
 from .renderers import PrometheusJSONRenderer, PrometheusTextRenderer
 
 logger = logging.getLogger(__name__)
+
+# In the text format, a family declaration names the family; a sample line names
+# the series before its labels/value. Preserve the original lines (including
+# timestamps and integer values) rather than parsing and re-serializing values.
+_METADATA = re.compile(r'^#\s+(HELP|TYPE)\s+("(?:\\.|[^"\\])*"|[^\s]+)(?:\s+(\S+))?')
+_SAMPLE_NAME = re.compile(r'[^{\s]+')
+_FAMILY_SUFFIXES = {'histogram': ('_bucket', '_count', '_sum'), 'summary': ('_count', '_sum')}
 
 
 def _build_registry():
@@ -43,12 +53,28 @@ def _build_registry():
 def _filter_by_metric_name(text: bytes, name_filter: str) -> bytes:
     """Keep only metric families whose name contains name_filter."""
     result = []
-    include = False
-    for line in text.decode().splitlines(keepends=True):
-        if line.startswith('# HELP '):
-            family_name = line.split(' ', 3)[2]
-            include = name_filter in family_name
-        if include:
+    sample_families = {}
+    for line in StringIO(text.decode()):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith('#'):
+            metadata = _METADATA.match(stripped)
+            if not metadata:
+                continue
+            directive, name, metric_type = metadata.groups()
+            if name.startswith('"'):
+                # Parse the name as HELP to avoid the parser's counter normalization.
+                name = next(iter(text_string_to_metric_families(f'# HELP {name}'))).name
+            if directive == 'TYPE':
+                for suffix in _FAMILY_SUFFIXES.get(metric_type, ()):
+                    sample_families[name + suffix] = name
+        else:
+            match = _SAMPLE_NAME.match(stripped)
+            # UTF-8 exposition can put a quoted metric name inside the braces.
+            name = match.group() if match else next(iter(text_string_to_metric_families(stripped))).name
+            name = sample_families.get(name, name)
+        if name_filter in name:
             result.append(line)
     return ''.join(result).encode()
 

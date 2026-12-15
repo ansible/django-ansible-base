@@ -156,6 +156,7 @@ legacy_tox_ini = """
         -r{toxinidir}/requirements/requirements_resource_registry.in
         -r{toxinidir}/requirements/requirements_feature_flags.in
         -r{toxinidir}/requirements/requirements_observability.in
+        -r{toxinidir}/requirements/requirements_prometheus.in
         -r{toxinidir}/requirements/requirements_testing.txt
         -r{toxinidir}/requirements/requirements_dev.txt
 

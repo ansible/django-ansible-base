@@ -36,17 +36,13 @@ class PrometheusJSONRenderer(JSONRenderer):
             return super().render(data, accepted_media_type, renderer_context)
         output = {}
         for family in text_string_to_metric_families(data.decode()):
-            samples = []
+            # Without metadata the parser yields one family per sample.
+            entry = output.setdefault(family.name, {'help_text': family.documentation, 'type': family.type, 'samples': []})
             for sample in family.samples:
                 item = {'labels': sample.labels, 'value': sample.value}
                 if family.type == 'histogram':
                     suffix = sample.name.rsplit('_', 1)[-1]
                     if suffix in ('bucket', 'sum', 'count'):
                         item['sample_type'] = suffix
-                samples.append(item)
-            output[family.name] = {
-                'help_text': family.documentation,
-                'type': family.type,
-                'samples': samples,
-            }
+                entry['samples'].append(item)
         return super().render(output, accepted_media_type, renderer_context)

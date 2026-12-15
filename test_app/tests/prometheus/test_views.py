@@ -5,7 +5,9 @@ isolated registry, and multiprocess behaviour.
 
 import json
 
+import pytest
 from prometheus_client import CONTENT_TYPE_LATEST
+from prometheus_client.parser import text_string_to_metric_families
 
 # ---------------------------------------------------------------------------
 # Basic endpoint behaviour
@@ -138,7 +140,7 @@ def test_custom_permission_class_honoured(client, settings):
 
 def test_metric_filter_returns_matching_family(client):
     client.get('/metrics/')  # ensure data exists
-    # Filter on the HELP-line name, which includes _total for counters.
+    # Match the counter's exposed name, including the _total suffix.
     response = client.get('/metrics/?metric=django_http_requests_total')
     content = response.content.decode()
     assert 'django_http_requests_total' in content
@@ -153,11 +155,43 @@ def test_metric_filter_empty_result_for_unknown_name(client):
 
 def test_metric_filter_partial_match(client):
     client.get('/metrics/')
-    # 'django_http' appears in the HELP lines for both request counter and histogram.
+    # Both the request counter and the latency histogram share this prefix.
     response = client.get('/metrics/?metric=django_http')
     content = response.content.decode()
     assert 'django_http' in content
     assert 'python_info' not in content
+
+
+def source_with_optional_metadata(request):
+    return (
+        b'# HELP source_documented A documented gauge\n# TYPE source_documented gauge\nsource_documented 1\n'
+        b'source_bare{node="one"} 2\nsource_bare{node="two"} 3\n'
+        b'# TYPE source_typed gauge\nsource_typed 4\n'
+    )
+
+
+@pytest.mark.parametrize(('name', 'values'), [('source_documented', [1]), ('source_bare', [2, 3]), ('source_typed', [4])])
+def test_metric_filter_with_optional_metadata(client, settings, name, values):
+    settings.ANSIBLE_PROMETHEUS_EXTRA_SOURCES = [f'{__name__}.source_with_optional_metadata']
+    response = client.get('/metrics/', {'metric': name})
+    assert response.status_code == 200
+    families = list(text_string_to_metric_families(response.content.decode()))
+    assert {family.name for family in families} == {name}
+    assert [sample.value for family in families for sample in family.samples] == values
+    data = client.get('/metrics/', {'metric': name}, HTTP_ACCEPT='application/json').json()
+    assert set(data) == {name}
+    assert [sample['value'] for sample in data[name]['samples']] == values
+
+
+def test_metric_filter_preserves_histogram_and_utf8_exposition():
+    from ansible_base.prometheus.views import _filter_by_metric_name
+
+    histogram = b'# TYPE latency histogram\nlatency_bucket{le="+Inf"} 1\nlatency_sum 2\nlatency_count 1\n'
+    quoted = '# HELP "queue size" Waiting jobs\n{"queue size",node="one"} 9007199254740993 1234\n'.encode()
+    exposition = histogram + quoted
+    assert _filter_by_metric_name(exposition, 'latency') == histogram
+    assert _filter_by_metric_name(exposition, 'latency_count') == b''
+    assert _filter_by_metric_name(exposition, 'queue size') == quoted
 
 
 # ---------------------------------------------------------------------------
