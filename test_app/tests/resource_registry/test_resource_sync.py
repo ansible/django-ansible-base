@@ -835,7 +835,7 @@ def test_remote_assignment_fetcher_multi_page_with_assignments():
     """Multi-page pagination collects assignments across pages and increments page number."""
     from ansible_base.rbac.models import RoleDefinition
 
-    RoleDefinition.objects.create(name='MultiPageRole', managed=True)
+    RoleDefinition.objects.create(name='MultiPageRole', content_type=RoleDefinition.objects.managed.team_member.content_type, managed=True)
 
     api_client = mock.Mock(spec=["list_user_assignments", "list_team_assignments"])
     page1 = _mock_response(
@@ -894,9 +894,10 @@ def test_remote_assignment_fetcher_handles_connection_error():
 @pytest.mark.django_db
 def test_remote_assignment_fetcher_uses_object_id_fallback():
     """When object_ansible_id is absent, object_id is used instead."""
-    from ansible_base.rbac.models import RoleDefinition
+    from ansible_base.rbac.models import DABContentType, RoleDefinition
+    from test_app.models import Inventory
 
-    RoleDefinition.objects.create(name='FallbackRole', managed=True)
+    RoleDefinition.objects.create(name='FallbackRole', content_type=DABContentType.objects.get_for_model(Inventory), managed=True)
 
     api_client = mock.Mock(spec=["list_user_assignments", "list_team_assignments"])
     api_client.list_user_assignments.return_value = _mock_response(
@@ -1087,7 +1088,7 @@ def test_get_ansible_id_or_pk_raises_for_missing_resource():
     assignment = role_def.give_permission(user, org)
 
     # Test get_ansible_id_or_pk raises
-    with pytest.raises(RuntimeError, match="organization .* was found without an associated Resource"):
+    with pytest.raises(RuntimeError, match="organization .* is missing its required object_ansible_id"):
         get_ansible_id_or_pk(assignment)
 
 
@@ -1719,3 +1720,34 @@ def test_sync_assignments_shields_affected_pair_but_allows_other_deletions(stdou
 
     # Only the genuinely revoked assignment should be deleted.
     mock_delete.assert_called_once_with(revoked_tuple)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('model_name', ['organization', 'team', 'authenticator'])
+@pytest.mark.parametrize('assignment_type', ['user', 'team'])
+@pytest.mark.parametrize('missing_id', [None, ''])
+def test_remote_registered_types_never_fall_back_to_valid_pk(model_name, assignment_type, missing_id):
+    from ansible_base.authentication.models import Authenticator
+    from ansible_base.rbac.models import DABContentType
+    from test_app.models import Organization, Team
+
+    model = {'organization': Organization, 'team': Team, 'authenticator': Authenticator}[model_name]
+    rd = RoleDefinition.objects.create(name='Strict Remote ID', content_type=DABContentType.objects.get_for_model(model), managed=True)
+    actor_id = str(uuid4())
+    good_id = str(uuid4())
+    api_client = mock.Mock(spec=['list_user_assignments', 'list_team_assignments'])
+    api_client.list_user_assignments.return_value = _mock_response()
+    api_client.list_team_assignments.return_value = _mock_response()
+    getattr(api_client, f'list_{assignment_type}_assignments').return_value = _mock_response(
+        body={
+            'results': [
+                {f'{assignment_type}_ansible_id': actor_id, 'role_definition': rd.name, 'object_id': '42', 'object_ansible_id': missing_id},
+                {f'{assignment_type}_ansible_id': actor_id, 'role_definition': rd.name, 'object_id': '43', 'object_ansible_id': good_id},
+            ],
+            'next': None,
+        }
+    )
+    result = RemoteAssignmentFetcher(api_client).fetch()
+    assert result.is_complete
+    assert result.protected_pairs == frozenset([(actor_id, rd.name, assignment_type)])
+    assert result.assignments == {AssignmentTuple(actor_id, good_id, rd.name, assignment_type)}
