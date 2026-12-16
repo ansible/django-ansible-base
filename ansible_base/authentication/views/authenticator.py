@@ -18,7 +18,7 @@ class AuthenticatorViewSet(AnsibleBaseDjangoAppApiView, ModelViewSet):
 
     resource_purpose = "authentication types for configuring user login methods (LDAP, SAML, OAuth)"
 
-    queryset = Authenticator.objects.all()
+    queryset = Authenticator.objects.order_by("id")
     serializer_class = AuthenticatorSerializer
     allow_service_token = True
 

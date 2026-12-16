@@ -109,7 +109,7 @@ class ResourceViewSet(
 
     resource_purpose = "resources indexed from connected AAP services for cross-service resource management"
 
-    queryset = Resource.objects.select_related("content_type__resource_type").all()
+    queryset = Resource.objects.select_related("content_type__resource_type").order_by("id")
     serializer_class = ResourceSerializer
     lookup_field = "ansible_id"
 
@@ -340,7 +340,7 @@ class ResourceTypeViewSet(
 
     resource_purpose = "resource type definitions from AAP services describing available resource schemas"
 
-    queryset = ResourceType.objects.all()
+    queryset = ResourceType.objects.order_by("id")
     serializer_class = ResourceTypeSerializer
     lookup_field = "name"
     lookup_value_regex = "[^/]+"
