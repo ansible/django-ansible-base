@@ -9,6 +9,7 @@ from django.core.exceptions import ValidationError
 from django.db.models import Q
 
 from ansible_base.lib.utils.apps import is_rbac_installed
+from ansible_base.rbac.remote import object_ansible_id_expected_for_content_type
 from ansible_base.resource_registry.models import Resource
 
 logger = logging.getLogger('ansible_base.rbac.role_sync_utils')
@@ -134,58 +135,23 @@ def _bulk_resolve_actor_ansible_ids(assignments: list, actor_attr: str) -> dict[
     }
 
 
-def _bulk_resolve_object_ansible_ids(assignments: list) -> dict[tuple[str, str], str]:
-    """Build a ``{(str(object_id), model_name): str(ansible_id)}`` map for org/team objects.
-
-    Only organization and team content types need Resource lookups — all
-    other types use the raw ``object_id`` directly.
-    """
-    org_team_ids = set()
-    org_team_types = set()
-    for a in assignments:
-        if a.object_id and a.content_type and a.content_type.model in ('organization', 'team'):
-            org_team_ids.add(str(a.object_id))
-            org_team_types.add((a.content_type.app_label, a.content_type.model))
-
-    if not org_team_ids:
-        return {}
-
-    resource_filter = Q(object_id__in=org_team_ids)
-    type_filters = Q()
-    for app_label, model in org_team_types:
-        type_filters |= Q(content_type__app_label=app_label, content_type__model=model)
-
-    return {
-        (str(obj_id), app_label, model): str(ansible_id)
-        for obj_id, app_label, model, ansible_id in Resource.objects.filter(resource_filter & type_filters).values_list(
-            'object_id', 'content_type__app_label', 'content_type__model', 'ansible_id'
-        )
-    }
-
-
 _SKIP = object()
 
 
-def _resolve_object_ansible_id(assignment, object_map: dict[tuple[str, str], str]):
-    """Resolve the ansible_id or pk for an assignment's target object.
+def _resolve_object_ansible_id(assignment):
+    """Read the stored object ID, skipping missing IDs on synchronized types.
 
-    Returns ``None`` for global assignments, the resolved ansible_id for
-    org/team objects, the raw ``object_id`` for other types, or the
-    sentinel ``_SKIP`` if an org/team resource is missing.
+    Global assignments have no object identifier. Types that do not expect an
+    ansible_id fall back to their raw primary key when no stored ID is available.
     """
     if not assignment.object_id or not assignment.content_type:
         return None
-
-    model_name = assignment.content_type.model
-    if model_name not in ('organization', 'team'):
-        return str(assignment.object_id)
-
-    key = (str(assignment.object_id), assignment.content_type.app_label, model_name)
-    resolved = object_map.get(key)
-    if resolved is None:
-        logger.error(f"{model_name} {assignment.object_id} found without an associated Resource, skipping assignment.")
+    if assignment.object_ansible_id is not None:
+        return str(assignment.object_ansible_id)
+    if object_ansible_id_expected_for_content_type(assignment.content_type):
+        logger.error(f"{assignment.content_type.model} {assignment.object_id} found without an associated Resource, skipping assignment.")
         return _SKIP
-    return resolved
+    return str(assignment.object_id)
 
 
 def _collect_assignment_tuples(
@@ -195,11 +161,10 @@ def _collect_assignment_tuples(
 ) -> set[AssignmentTuple]:
     """Convert a list of Django assignment model instances into AssignmentTuples.
 
-    Resolves actor and object ansible_ids in bulk, then builds tuples.
-    Skips assignments whose actor lacks a Resource entry.
+    Resolves actor ansible_ids in bulk and reads stored object ansible_ids.
+    Skips assignments with missing actor resources or expected object IDs.
     """
     actor_map = _bulk_resolve_actor_ansible_ids(assignment_list, actor_attr)
-    object_map = _bulk_resolve_object_ansible_ids(assignment_list)
     result: set[AssignmentTuple] = set()
 
     for a in assignment_list:
@@ -208,7 +173,7 @@ def _collect_assignment_tuples(
         if actor_ansible_id is None:
             continue
 
-        ansible_id_or_pk = _resolve_object_ansible_id(a, object_map)
+        ansible_id_or_pk = _resolve_object_ansible_id(a)
         if ansible_id_or_pk is _SKIP:
             continue
 

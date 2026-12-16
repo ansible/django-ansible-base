@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Union, cast
 
 from django.apps import apps as django_apps
@@ -351,11 +351,15 @@ def _resolve_object_ansible_id(ra: ResolvedAssignment, object_ansible_ids: dict[
     return object_ansible_ids.get((ra.content_type.app_label, ra.content_type.model, ra.object_id))
 
 
+def _fill_object_ansible_ids(resolved: Sequence[ResolvedAssignment], object_ansible_ids: dict[tuple[str, str, str], str]) -> list[ResolvedAssignment]:
+    """Replace unresolved values with concrete IDs or None before creating rows."""
+    return [replace(ra, object_ansible_id=_resolve_object_ansible_id(ra, object_ansible_ids)) for ra in resolved]
+
+
 def _create_assignments(
     user_resolved: list[ResolvedAssignment],
     team_resolved: list[ResolvedAssignment],
     lookup: ObjectRoleLookup,
-    object_ansible_ids: dict[tuple[str, str, str], str],
 ) -> list[AssignmentBase]:
     """Bulk-create user and team assignment objects; return only the newly-created rows.
 
@@ -378,7 +382,7 @@ def _create_assignments(
             role_definition=ra.role_definition,
             content_type=ra.content_type,
             object_id=ra.object_id,
-            object_ansible_id=_resolve_object_ansible_id(ra, object_ansible_ids),
+            object_ansible_id=ra.object_ansible_id,
             created_by=created_by,
         )
         for ra in user_resolved
@@ -396,7 +400,7 @@ def _create_assignments(
             role_definition=ra.role_definition,
             content_type=ra.content_type,
             object_id=ra.object_id,
-            object_ansible_id=_resolve_object_ansible_id(ra, object_ansible_ids),
+            object_ansible_id=ra.object_ansible_id,
             created_by=created_by,
         )
         for ra in team_resolved
@@ -669,8 +673,10 @@ def give_assignments(
     user_resolved = list(user_resolved)
     team_resolved = list(team_resolved)
     object_ansible_ids = _batch_resolve_object_ansible_ids(user_resolved + team_resolved)
+    user_resolved = _fill_object_ansible_ids(user_resolved, object_ansible_ids)
+    team_resolved = _fill_object_ansible_ids(team_resolved, object_ansible_ids)
     lookup = _ensure_object_roles(user_resolved + team_resolved)
-    created_assignments = _create_assignments(user_resolved, team_resolved, lookup, object_ansible_ids)
+    created_assignments = _create_assignments(user_resolved, team_resolved, lookup)
 
     _clear_singleton_caches(created_assignments)
 
