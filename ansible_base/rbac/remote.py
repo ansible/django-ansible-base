@@ -1,3 +1,4 @@
+import enum
 import inspect
 import uuid
 from typing import Type, Union
@@ -5,7 +6,67 @@ from typing import Type, Union
 from django.apps import apps
 from django.conf import settings
 from django.db import models
+from django.utils.functional import cached_property
 from django.utils.module_loading import import_string
+
+
+class _Unresolved(enum.Enum):
+    """Sentinel type: an ansible_id that has not been determined yet.
+
+    This is deliberately distinct from ``None``. ``None`` is a positive statement -- "this object
+    has no ansible_id" (its type is not a synchronized resource type). ``UNRESOLVED`` means "nobody
+    has said yet," which lets resolution be deferred and then answered from the type: resolve it for
+    a synchronized type, or settle on ``None`` for a type that never has one. Keeping the two apart
+    is what stops a stored NULL from being ambiguous (see GenericObject.object_ansible_id_expected).
+
+    An ``enum`` member is used so static typing narrows ``x is UNRESOLVED`` / ``x is not UNRESOLVED``.
+    """
+
+    token = 0
+
+    def __repr__(self) -> str:
+        return 'UNRESOLVED'
+
+    def __bool__(self) -> bool:
+        return False
+
+
+UNRESOLVED = _Unresolved.token
+
+# A resolved ansible_id (a UUID string), a positive "no ansible_id" (None), or the not-yet-known
+# sentinel. Used wherever an ansible_id is carried before it has been resolved to a concrete value.
+ObjectAnsibleId = Union[str, None, _Unresolved]
+
+
+def object_ansible_id_expected_for_content_type(content_type) -> bool:
+    """Whether an assignment on this content type is expected to carry an object_ansible_id.
+
+    This is a property of the TYPE, derived from the resource registry -- never from any individual
+    object, and never by asking "does this object happen to have a Resource row." A NULL
+    object_ansible_id is then interpretable from the type alone:
+
+        expected=True  + NULL -> not resolved yet (a local synchronized resource; backfill fills it)
+        expected=False + NULL -> the type has no ansible_id (not a synchronized resource type)
+
+    Remote types (no local model, foreign service) are not synchronized into this service, so they
+    are never expected to resolve locally. Local models are expected only when registered as a
+    resource -- registration is what gives them a Resource and thus an ansible_id.
+    """
+    if content_type is None or content_type.is_remote:
+        return False
+    registry = get_resource_registry()
+    if registry is None:
+        return False
+    try:
+        model = content_type.model_class()
+    except LookupError:
+        return False
+    try:
+        registry.get_config_for_model(model=model)
+    except KeyError:
+        return False
+    return True
+
 
 """
 This module has utilities related to processing of remote objects.
@@ -108,20 +169,40 @@ class GenericObject:
     def __hash__(self):
         return hash((self.content_type_id, self.pk))
 
+    @cached_property
+    def object_ansible_id_expected(self) -> bool:
+        """Whether an assignment on this object's type is expected to carry an object_ansible_id.
+
+        This lives on GenericObject (not RemoteObject) because it applies equally to a local object
+        reference and a remote one -- both resolve to the same type-level answer. It is derived once
+        from the type and cached, so a NULL object_ansible_id can be interpreted (not-resolved-yet vs
+        has-none) without ever probing whether a given object has a Resource row.
+        """
+        content_type = getattr(self, 'content_type', None)
+        if content_type is None:
+            ct_model = apps.get_model('dab_rbac', 'DABContentType')
+            try:
+                content_type = ct_model.objects.get(id=self.content_type_id)
+            except ct_model.DoesNotExist:
+                return False
+        return object_ansible_id_expected_for_content_type(content_type)
+
 
 class RemoteObject(GenericObject):
     """Placeholder for objects that live in another project."""
 
-    def __init__(self, content_type: models.Model, object_id: Union[int, str], parent_reference=None, ansible_id: Union[str, uuid.UUID, None] = None):
+    def __init__(self, content_type: models.Model, object_id: Union[int, str], parent_reference=None, ansible_id: ObjectAnsibleId = UNRESOLVED):
         super().__init__(content_type.id, object_id)
         self.content_type = content_type
         # Since object is remote, we do not have its properties here, so a pointer to the parent can be specified here
         self.parent_reference = parent_reference
-        # The resource UUID (ansible_id) of this remote object. A remote object does not exist in
-        # the local Resource registry, so DAB cannot look its ansible_id up -- the caller, which
-        # received the object from the owning service, is the only source of truth for it. When set,
-        # it is stored verbatim on the created assignment's object_ansible_id field.
-        self.ansible_id = str(ansible_id) if ansible_id is not None else None
+        # The resource UUID (ansible_id) of this remote object. A remote object does not exist in the
+        # local Resource registry, so DAB cannot look its ansible_id up -- the caller, which received
+        # the object from the owning service, is the only source of truth for it. Three states:
+        #   a UUID    -- the known value, stored verbatim on the assignment's object_ansible_id
+        #   None      -- a positive assertion that this object has no ansible_id
+        #   UNRESOLVED -- the default: not supplied; the type decides (see object_ansible_id_expected)
+        self.ansible_id = str(ansible_id) if ansible_id not in (None, UNRESOLVED) else ansible_id
         if not hasattr(self, '_meta'):
             # If object is created without a type-specific subclass, do the best we can
             self._meta = StandinMeta(content_type, abstract=True)
