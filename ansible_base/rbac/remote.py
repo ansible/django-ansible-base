@@ -68,6 +68,25 @@ def object_ansible_id_expected_for_content_type(content_type) -> bool:
     return True
 
 
+def resolve_object_identifier(content_type, object_id, object_ansible_id=None) -> str | None:
+    """Choose a synchronization identifier without guessing from available data.
+
+    Registered local types require a resource UUID. Only types which do not
+    expect one may use their primary key, validated against that type's field.
+    Remote UUIDs supplied by the owning service are preserved.
+    """
+    if content_type is None:
+        return None
+    if object_ansible_id not in (None, ''):
+        return str(object_ansible_id)
+    if object_ansible_id_expected_for_content_type(content_type):
+        raise ValueError(f"{content_type.model} {object_id} is missing its required object_ansible_id")
+    if object_id in (None, ''):
+        raise ValueError(f"{content_type.model} requires an object identifier")
+    content_type.model_class()._meta.pk.to_python(object_id)
+    return str(object_id)
+
+
 """
 This module has utilities related to processing of remote objects.
 Those are, objects that exist on other systems,

@@ -9,7 +9,7 @@ from django.core.exceptions import ValidationError
 from django.db.models import Q
 
 from ansible_base.lib.utils.apps import is_rbac_installed
-from ansible_base.rbac.remote import object_ansible_id_expected_for_content_type
+from ansible_base.rbac.remote import object_ansible_id_expected_for_content_type, resolve_object_identifier
 from ansible_base.resource_registry.models import Resource
 
 logger = logging.getLogger('ansible_base.rbac.role_sync_utils')
@@ -47,39 +47,14 @@ class AssignmentTuple:
         )
 
 
-def get_ansible_id_or_pk(assignment) -> str:
-    """Resolve the ansible_id or raw PK for an assignment's target object.
-
-    For organization/team content types the object's ``ansible_id`` is
-    looked up via the Resource table.  For all other types the raw
-    ``object_id`` is returned directly.
-    """
+def get_ansible_id_or_pk(assignment) -> str | None:
+    """Read the stored identifier using the target type's synchronization rules."""
     if not is_rbac_installed():
         raise RuntimeError("get_ansible_id_or_pk requires ansible_base.rbac to be installed")
-    if assignment.content_type.model in ('organization', 'team'):
-        object_resource = Resource.objects.filter(
-            object_id=assignment.object_id,
-            content_type__app_label=assignment.content_type.app_label,
-            content_type__model=assignment.content_type.model,
-        ).first()
-        if object_resource:
-            ansible_id_or_pk = object_resource.ansible_id
-        else:
-            raise RuntimeError(f"Error: {assignment.content_type.model} {assignment.object_id} was found without an associated Resource.")
-    else:
-        ansible_id_or_pk = assignment.object_id
-
-    return str(ansible_id_or_pk)
-
-
-def _is_resource_registered(model) -> bool:
-    """Check if a model is registered in the resource registry."""
-    from ansible_base.resource_registry.registry import get_registry
-
-    registry = get_registry()
-    if not registry:  # pragma: no branch — typeguard import hook breaks branch tracking
-        return False
-    return model._meta.label in registry.get_resources()
+    try:
+        return resolve_object_identifier(assignment.content_type, assignment.object_id, assignment.object_ansible_id)
+    except (TypeError, ValueError, ValidationError) as exc:
+        raise RuntimeError(str(exc)) from exc
 
 
 def get_content_object(role_definition, assignment_tuple: AssignmentTuple) -> Any:
@@ -91,24 +66,21 @@ def get_content_object(role_definition, assignment_tuple: AssignmentTuple) -> An
     identifier = assignment_tuple.ansible_id_or_pk
     expected_ct = role_definition.content_type
     model = expected_ct.model_class()
-    # Assignment identifiers can be Resource ansible_ids or local primary keys.
-    # Resolve the Resource first, then validate the PK before querying the model.
-    if expected_ct.model in ('organization', 'team') or _is_resource_registered(model):
-        try:
-            object_resource = Resource.objects.get(
-                ansible_id=identifier,
-                content_type__app_label=expected_ct.app_label,
-                content_type__model=expected_ct.model,
-            )
-        except (Resource.DoesNotExist, ValueError, ValidationError):
-            pass
-        else:
-            return object_resource.content_object
+    # The type selects the namespace. A failed UUID lookup must never select
+    # an unrelated object whose local primary key happens to match the input.
+    if object_ansible_id_expected_for_content_type(expected_ct):
+        obj = Resource.objects.get(
+            ansible_id=identifier,
+            content_type__app_label=expected_ct.app_label,
+            content_type__model=expected_ct.model,
+        ).content_object
+        if obj is None:
+            raise ValueError(f"Resource {identifier!r} has no target object")
+        return obj
 
-    try:
-        object_pk = model._meta.pk.to_python(identifier)
-    except (TypeError, ValueError, ValidationError) as exc:
-        raise ValueError(f"Could not resolve {identifier!r} as a Resource ansible_id or a primary key for {model._meta.label}") from exc
+    if identifier in (None, ''):
+        raise ValueError(f"{expected_ct.model} requires an object identifier")
+    object_pk = model._meta.pk.to_python(identifier)
 
     return model.objects.get(pk=object_pk)
 
@@ -144,14 +116,11 @@ def _resolve_object_ansible_id(assignment):
     Global assignments have no object identifier. Types that do not expect an
     ansible_id fall back to their raw primary key when no stored ID is available.
     """
-    if not assignment.object_id or not assignment.content_type:
-        return None
-    if assignment.object_ansible_id is not None:
-        return str(assignment.object_ansible_id)
-    if object_ansible_id_expected_for_content_type(assignment.content_type):
-        logger.error(f"{assignment.content_type.model} {assignment.object_id} found without an associated Resource, skipping assignment.")
+    try:
+        return resolve_object_identifier(assignment.content_type, assignment.object_id, assignment.object_ansible_id)
+    except (TypeError, ValueError, ValidationError) as exc:
+        logger.error("%s, skipping assignment.", exc)
         return _SKIP
-    return str(assignment.object_id)
 
 
 def _collect_assignment_tuples(
@@ -236,10 +205,8 @@ def delete_local_assignment(assignment_tuple: AssignmentTuple) -> bool:
         resource = Resource.objects.get(ansible_id=assignment_tuple.actor_ansible_id)
         actor = resource.content_object
 
-        content_object = None
-        if assignment_tuple.ansible_id_or_pk:
+        if role_definition.content_type_id is not None:
             content_object = get_content_object(role_definition, assignment_tuple)
-        if content_object:
             role_definition.remove_permission(actor, content_object)
         else:
             role_definition.remove_global_permission(actor)
@@ -263,10 +230,8 @@ def create_local_assignment(assignment_tuple: AssignmentTuple) -> bool:
         resource = Resource.objects.get(ansible_id=assignment_tuple.actor_ansible_id)
         actor = resource.content_object
 
-        content_object = None
-        if assignment_tuple.ansible_id_or_pk:
+        if role_definition.content_type_id is not None:
             content_object = get_content_object(role_definition, assignment_tuple)
-        if content_object:
             role_definition.give_permission(actor, content_object)
         else:
             role_definition.give_global_permission(actor)
