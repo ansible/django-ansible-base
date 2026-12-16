@@ -12,14 +12,15 @@ NOT patch ``object_ansible_id`` onto the rows after the fact -- DAB does both. T
 that contract so the importer can stay a thin triple-builder.
 """
 
+from unittest import mock
 from uuid import uuid4
 
 import pytest
 from django.contrib.contenttypes.models import ContentType
 
 from ansible_base.rbac.models import DABContentType, RoleTeamAssignment, RoleUserAssignment
-from ansible_base.rbac.pipeline import bulk_give_permissions
-from ansible_base.rbac.remote import GenericObject, RemoteObject, object_ansible_id_expected_for_content_type
+from ansible_base.rbac.pipeline import ResolvedAssignment, _fill_object_ansible_ids, bulk_give_permissions
+from ansible_base.rbac.remote import UNRESOLVED, GenericObject, RemoteObject, object_ansible_id_expected_for_content_type
 from ansible_base.resource_registry.models import Resource
 
 
@@ -137,3 +138,28 @@ def test_local_object_ansible_id_still_from_registry(org_inv_rd, rando, organiza
 
     assignment = RoleUserAssignment.objects.get(user=rando, role_definition=org_inv_rd, object_id=str(organization.pk))
     assert str(assignment.object_ansible_id) == str(resource.ansible_id)
+
+
+@pytest.mark.parametrize(
+    'global_assignment,supplied,batch_id,expected',
+    [
+        (True, 'ignored', 'batch-uuid', None),
+        (True, UNRESOLVED, None, None),
+        (False, 'explicit-uuid', 'batch-uuid', 'explicit-uuid'),
+        (False, None, 'batch-uuid', None),
+        (False, UNRESOLVED, 'batch-uuid', 'batch-uuid'),
+        (False, UNRESOLVED, None, None),
+    ],
+)
+def test_fill_object_ansible_ids_preserves_assignment_identity(global_assignment, supplied, batch_id, expected):
+    ct = None if global_assignment else mock.Mock(pk=3, app_label='test_app', model='organization')
+    original = ResolvedAssignment(mock.Mock(pk=1), mock.Mock(pk=2), ct, None if global_assignment else '42', '', supplied)
+    batch = {('test_app', 'organization', '42'): batch_id} if batch_id is not None else {}
+
+    [filled] = _fill_object_ansible_ids([original], batch)
+
+    assert filled.object_ansible_id == expected
+    assert filled.object_ansible_id is not UNRESOLVED
+    assert filled == original
+    assert hash(filled) == hash(original)
+    assert original.object_ansible_id is supplied
