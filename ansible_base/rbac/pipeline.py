@@ -48,6 +48,9 @@ class ResolvedAssignment:
     content_type: DABContentType | None
     object_id: str | None
     parent_reference: str
+    # Caller-supplied resource UUID for a remote object (from RemoteObject.ansible_id). None for
+    # local objects, whose object_ansible_id is resolved from the local Resource registry instead.
+    object_ansible_id: str | None = None
 
     def _key(self) -> tuple:
         """The DB uniqueness key: (actor, role_definition, content_type, object_id)."""
@@ -67,26 +70,33 @@ PermissionTriple = tuple[RoleDefinition, models.Model, Union[ContentObject, None
 ObjectRoleLookup = dict[tuple[int, str], ObjectRole]
 
 
-def _resolve_content_object(obj: models.Model | RemoteObject | None) -> tuple[DABContentType | None, str | None, str]:
-    """Resolve content_type, object_id, and parent_reference from a content object.
+def _resolve_content_object(obj: models.Model | RemoteObject | None) -> tuple[DABContentType | None, str | None, str, str | None]:
+    """Resolve content_type, object_id, parent_reference, and object_ansible_id from a content object.
 
-    For None (a global/singleton assignment): returns (None, None, '') -- there is no
+    For None (a global/singleton assignment): returns (None, None, '', None) -- there is no
     content object, so there is no ObjectRole and nothing to recompute.
-    For RemoteObject: uses its own attributes directly.
-    For local Django models: resolves parent_reference from the registered parent FK.
+    For RemoteObject: uses its own attributes directly, including the caller-supplied ansible_id
+    (the object lives in another service, so its UUID cannot be resolved locally).
+    For local Django models: resolves parent_reference from the registered parent FK; the
+    object_ansible_id is None here and is resolved later from the local Resource registry.
     """
     if obj is None:
-        return None, None, ''
+        return None, None, '', None
     if isinstance(obj, RemoteObject):
-        return cast(DABContentType, obj.content_type), str(obj.object_id), str(obj.parent_reference) if obj.parent_reference else ''
+        return (
+            cast(DABContentType, obj.content_type),
+            str(obj.object_id),
+            str(obj.parent_reference) if obj.parent_reference else '',
+            obj.ansible_id,
+        )
     ct = cast(DABContentType, DABContentType.objects.get_for_model(obj))
     object_id = str(obj._meta.pk.get_db_prep_value(obj.pk, connection))
     parent_field_name = permission_registry.get_parent_fd_name(type(obj))
     if parent_field_name:
         parent_id = getattr(obj, f'{parent_field_name}_id', None)
         if parent_id is not None:
-            return ct, object_id, str(parent_id)
-    return ct, object_id, ''
+            return ct, object_id, str(parent_id), None
+    return ct, object_id, '', None
 
 
 def _resolve_triples(
@@ -105,8 +115,8 @@ def _resolve_triples(
     content_objects: dict[tuple[int, str], ContentObject] = {}
 
     for rd, actor, obj in triples:
-        ct, object_id, parent_ref = _resolve_content_object(obj)
-        resolved.append(ResolvedAssignment(rd, actor, ct, object_id, parent_ref))
+        ct, object_id, parent_ref, object_ansible_id = _resolve_content_object(obj)
+        resolved.append(ResolvedAssignment(rd, actor, ct, object_id, parent_ref, object_ansible_id))
         if ct is not None and object_id is not None:
             content_objects[(ct.id, object_id)] = obj
 
@@ -135,7 +145,7 @@ def _resolve_assignments(
 
     user_resolved: list[ResolvedAssignment] = []
     for rd, actor, obj in user_permissions:
-        obj_ct, object_id, parent_ref = _resolve_content_object(obj)
+        obj_ct, object_id, parent_ref, object_ansible_id = _resolve_content_object(obj)
         if obj is None:
             validate_global_assignment(rd, actor)
         else:
@@ -146,12 +156,12 @@ def _resolve_assignments(
                 validate_assignment(rd, obj)
                 validated_pairs.add(key)
             content_objects[(obj_ct.id, object_id)] = obj
-        user_resolved.append(ResolvedAssignment(rd, actor, obj_ct, object_id, parent_ref))
+        user_resolved.append(ResolvedAssignment(rd, actor, obj_ct, object_id, parent_ref, object_ansible_id))
 
     team_validated_pairs: set[tuple[int, int]] = set()
     team_resolved: list[ResolvedAssignment] = []
     for rd, actor, obj in team_permissions:
-        obj_ct, object_id, parent_ref = _resolve_content_object(obj)
+        obj_ct, object_id, parent_ref, object_ansible_id = _resolve_content_object(obj)
         if obj is None:
             validate_global_assignment(rd, actor)
         else:
@@ -167,7 +177,7 @@ def _resolve_assignments(
                 validate_team_assignment_enabled(obj_ct, has_team_perm=has_team_perm, has_org_member=has_org_member)
                 team_validated_pairs.add(key)
             content_objects[(obj_ct.id, object_id)] = obj
-        team_resolved.append(ResolvedAssignment(rd, actor, obj_ct, object_id, parent_ref))
+        team_resolved.append(ResolvedAssignment(rd, actor, obj_ct, object_id, parent_ref, object_ansible_id))
 
     return user_resolved, team_resolved, content_objects
 
@@ -309,6 +319,21 @@ def _fire_post_save(created_assignments: list[AssignmentBase]) -> None:
         post_save.send(sender=type(assignment), instance=assignment, created=True, raw=False, using='default', update_fields=None)
 
 
+def _resolve_object_ansible_id(ra: ResolvedAssignment, object_ansible_ids: dict[tuple[str, str, str], str]) -> str | None:
+    """Pick the object_ansible_id to store for one resolved assignment.
+
+    A caller-supplied UUID (ResolvedAssignment.object_ansible_id, set for remote objects from
+    RemoteObject.ansible_id) always wins, because a remote object is not in the local Resource
+    registry and so has no entry in object_ansible_ids. Local objects fall back to the registry
+    lookup. Global assignments (no content type) have no object_ansible_id.
+    """
+    if ra.content_type is None:
+        return None
+    if ra.object_ansible_id is not None:
+        return ra.object_ansible_id
+    return object_ansible_ids.get((ra.content_type.app_label, ra.content_type.model, ra.object_id))
+
+
 def _create_assignments(
     user_resolved: list[ResolvedAssignment],
     team_resolved: list[ResolvedAssignment],
@@ -336,7 +361,7 @@ def _create_assignments(
             role_definition=ra.role_definition,
             content_type=ra.content_type,
             object_id=ra.object_id,
-            object_ansible_id=object_ansible_ids.get((ra.content_type.app_label, ra.content_type.model, ra.object_id)) if ra.content_type else None,
+            object_ansible_id=_resolve_object_ansible_id(ra, object_ansible_ids),
             created_by=created_by,
         )
         for ra in user_resolved
@@ -354,7 +379,7 @@ def _create_assignments(
             role_definition=ra.role_definition,
             content_type=ra.content_type,
             object_id=ra.object_id,
-            object_ansible_id=object_ansible_ids.get((ra.content_type.app_label, ra.content_type.model, ra.object_id)) if ra.content_type else None,
+            object_ansible_id=_resolve_object_ansible_id(ra, object_ansible_ids),
             created_by=created_by,
         )
         for ra in team_resolved

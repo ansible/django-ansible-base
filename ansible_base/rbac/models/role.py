@@ -419,7 +419,7 @@ class RoleDefinition(CommonModel):
             assignments = bulk_give_permissions(user_permissions=user_perms, team_permissions=team_perms)
             if assignments:
                 return assignments[0]
-            content_type, object_id, _ = _resolve_content_object(content_object)
+            content_type, object_id, _, _ = _resolve_content_object(content_object)
             return model.objects.filter(role_definition=self, content_type=content_type, object_id=object_id, **actor_filter).first()
 
         return self._grant_with_retry(grant, model, f'Assignment of {self} to {actor} on {content_object}')
