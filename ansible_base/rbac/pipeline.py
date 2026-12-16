@@ -25,7 +25,7 @@ from ansible_base.rbac.evaluations import bound_singleton_permissions
 from ansible_base.rbac.models.content_type import DABContentType
 from ansible_base.rbac.models.role import AssignmentBase, ObjectRole, RoleDefinition, RoleTeamAssignment, RoleUserAssignment
 from ansible_base.rbac.permission_registry import permission_registry
-from ansible_base.rbac.remote import RemoteObject
+from ansible_base.rbac.remote import UNRESOLVED, ObjectAnsibleId, RemoteObject, object_ansible_id_expected_for_content_type
 from ansible_base.rbac.resource_queries import resolve_resource_ids
 from ansible_base.rbac.triggers import dab_rbac_assignments_created, dab_rbac_assignments_pre_delete
 from ansible_base.rbac.validators import validate_assignment, validate_assignment_actor, validate_global_assignment, validate_team_assignment_enabled
@@ -48,9 +48,10 @@ class ResolvedAssignment:
     content_type: DABContentType | None
     object_id: str | None
     parent_reference: str
-    # Caller-supplied resource UUID for a remote object (from RemoteObject.ansible_id). None for
-    # local objects, whose object_ansible_id is resolved from the local Resource registry instead.
-    object_ansible_id: str | None = None
+    # The ansible_id as known at resolve time: a UUID (remote object, caller-supplied), None (a
+    # positive "this object has no ansible_id"), or UNRESOLVED -- the default, meaning it was not
+    # supplied and will be resolved from the local Resource registry if the type expects one.
+    object_ansible_id: ObjectAnsibleId = UNRESOLVED
 
     def _key(self) -> tuple:
         """The DB uniqueness key: (actor, role_definition, content_type, object_id)."""
@@ -70,7 +71,7 @@ PermissionTriple = tuple[RoleDefinition, models.Model, Union[ContentObject, None
 ObjectRoleLookup = dict[tuple[int, str], ObjectRole]
 
 
-def _resolve_content_object(obj: models.Model | RemoteObject | None) -> tuple[DABContentType | None, str | None, str, str | None]:
+def _resolve_content_object(obj: models.Model | RemoteObject | None) -> tuple[DABContentType | None, str | None, str, ObjectAnsibleId]:
     """Resolve content_type, object_id, parent_reference, and object_ansible_id from a content object.
 
     For None (a global/singleton assignment): returns (None, None, '', None) -- there is no
@@ -78,7 +79,8 @@ def _resolve_content_object(obj: models.Model | RemoteObject | None) -> tuple[DA
     For RemoteObject: uses its own attributes directly, including the caller-supplied ansible_id
     (the object lives in another service, so its UUID cannot be resolved locally).
     For local Django models: resolves parent_reference from the registered parent FK; the
-    object_ansible_id is None here and is resolved later from the local Resource registry.
+    object_ansible_id is UNRESOLVED here and is resolved later from the local Resource registry
+    (if the type expects one).
     """
     if obj is None:
         return None, None, '', None
@@ -95,8 +97,8 @@ def _resolve_content_object(obj: models.Model | RemoteObject | None) -> tuple[DA
     if parent_field_name:
         parent_id = getattr(obj, f'{parent_field_name}_id', None)
         if parent_id is not None:
-            return ct, object_id, str(parent_id), None
-    return ct, object_id, '', None
+            return ct, object_id, str(parent_id), UNRESOLVED
+    return ct, object_id, '', UNRESOLVED
 
 
 def _resolve_triples(
@@ -185,20 +187,33 @@ def _resolve_assignments(
 def _batch_resolve_object_ansible_ids(resolved: Sequence[ResolvedAssignment]) -> dict[tuple[str, str, str], str]:
     """Resolve local assignment resources in one query for the whole batch.
 
-    Global assignments (content_type is None) are skipped - they have no object_ansible_id.
+    Only assignments whose object_ansible_id is still UNRESOLVED and whose type is expected to have
+    one (object_ansible_id_expected) are looked up. Global assignments (no content type), remote
+    objects, caller-supplied values, and types that never have an ansible_id are all skipped, so no
+    Resource query is issued for a type that could not answer it.
     """
     if not resolved or not django_apps.is_installed('ansible_base.resource_registry'):
         return {}
 
     object_ids_by_type: dict[tuple[str, str], set[str]] = {}
     services_by_type: dict[tuple[str, str], set[str]] = {}
+    expected_by_ct_id: dict[int, bool] = {}  # memoize the type-level check across the batch
     for assignment in resolved:
         content_type = assignment.content_type
-        if content_type is None:
+        if content_type is None or assignment.object_ansible_id is not UNRESOLVED:
+            continue
+        expected = expected_by_ct_id.get(content_type.id)
+        if expected is None:
+            expected = object_ansible_id_expected_for_content_type(content_type)
+            expected_by_ct_id[content_type.id] = expected
+        if not expected:
             continue
         content_type_key = (content_type.app_label, content_type.model)
         object_ids_by_type.setdefault(content_type_key, set()).add(assignment.object_id)
         services_by_type.setdefault(content_type_key, set()).add(content_type.service)
+
+    if not object_ids_by_type:
+        return {}
 
     return resolve_resource_ids(object_ids_by_type, services_by_type)
 
@@ -322,14 +337,16 @@ def _fire_post_save(created_assignments: list[AssignmentBase]) -> None:
 def _resolve_object_ansible_id(ra: ResolvedAssignment, object_ansible_ids: dict[tuple[str, str, str], str]) -> str | None:
     """Pick the object_ansible_id to store for one resolved assignment.
 
-    A caller-supplied UUID (ResolvedAssignment.object_ansible_id, set for remote objects from
-    RemoteObject.ansible_id) always wins, because a remote object is not in the local Resource
-    registry and so has no entry in object_ansible_ids. Local objects fall back to the registry
-    lookup. Global assignments (no content type) have no object_ansible_id.
+    Precedence:
+      - a global assignment (no content type) has no object_ansible_id -> None
+      - a value the caller already supplied -- a UUID or a positive None (object has no ansible_id) --
+        wins; a remote object is not in the local registry, so this is the only way it gets one
+      - otherwise (UNRESOLVED) fall back to the batch registry lookup, which only holds the types
+        expected to have one; a miss stays None
     """
     if ra.content_type is None:
         return None
-    if ra.object_ansible_id is not None:
+    if ra.object_ansible_id is not UNRESOLVED:
         return ra.object_ansible_id
     return object_ansible_ids.get((ra.content_type.app_label, ra.content_type.model, ra.object_id))
 

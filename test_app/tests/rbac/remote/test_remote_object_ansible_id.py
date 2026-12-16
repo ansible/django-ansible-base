@@ -17,9 +17,9 @@ from uuid import uuid4
 import pytest
 from django.contrib.contenttypes.models import ContentType
 
-from ansible_base.rbac.models import RoleTeamAssignment, RoleUserAssignment
+from ansible_base.rbac.models import DABContentType, RoleTeamAssignment, RoleUserAssignment
 from ansible_base.rbac.pipeline import bulk_give_permissions
-from ansible_base.rbac.remote import RemoteObject
+from ansible_base.rbac.remote import GenericObject, RemoteObject, object_ansible_id_expected_for_content_type
 from ansible_base.resource_registry.models import Resource
 
 
@@ -81,6 +81,45 @@ def test_remote_object_without_ansible_id_is_null(foo_type, foo_rd, rando):
 
     assignment.refresh_from_db()
     assert assignment.object_ansible_id is None
+
+
+@pytest.mark.django_db
+def test_object_ansible_id_expected_is_a_type_level_fact(foo_type, organization, inventory):
+    """Whether object_ansible_id is expected is decided by the type, never by probing an object.
+
+    Organization is a registered (synchronized) resource -> expected. Inventory is a local model
+    that is not registered as a resource -> not expected. A remote type has no local model -> not
+    expected. This is what lets a NULL be read as "not resolved yet" vs "has none" from the type.
+    """
+    org_ct = DABContentType.objects.get_for_model(organization)
+    inv_ct = DABContentType.objects.get_for_model(inventory)
+
+    assert object_ansible_id_expected_for_content_type(org_ct) is True
+    assert object_ansible_id_expected_for_content_type(inv_ct) is False
+    assert object_ansible_id_expected_for_content_type(foo_type) is False  # remote
+
+    # The same answer is reachable from the object reference (GenericObject), cached per instance.
+    assert GenericObject(org_ct.id, organization.pk).object_ansible_id_expected is True
+    assert GenericObject(inv_ct.id, inventory.pk).object_ansible_id_expected is False
+    assert RemoteObject(content_type=foo_type, object_id=5).object_ansible_id_expected is False
+
+
+@pytest.mark.django_db
+def test_unresolved_default_and_explicit_none_both_store_null_for_remote(foo_type, foo_rd, rando):
+    """The UNRESOLVED default and an explicit ansible_id=None both persist NULL for a remote object.
+
+    The distinction between them is intent (not-supplied vs known-absent), not stored value: a
+    remote type is never expected to resolve locally, so either way the field is NULL and the type
+    says so. The stored NULL stays interpretable via the object's object_ansible_id_expected.
+    """
+    unresolved = foo_rd.give_permission(rando, RemoteObject(content_type=foo_type, object_id=21))  # UNRESOLVED default
+    explicit_none = foo_rd.give_permission(rando, RemoteObject(content_type=foo_type, object_id=22, ansible_id=None))
+
+    for assignment in (unresolved, explicit_none):
+        assignment.refresh_from_db()
+        assert assignment.object_ansible_id is None
+        # the NULL is not ambiguous: the type tells us it was never expected to have one
+        assert assignment.content_object.object_ansible_id_expected is False
 
 
 @pytest.mark.django_db
