@@ -112,11 +112,16 @@ class GenericObject:
 class RemoteObject(GenericObject):
     """Placeholder for objects that live in another project."""
 
-    def __init__(self, content_type: models.Model, object_id: Union[int, str], parent_reference=None):
+    def __init__(self, content_type: models.Model, object_id: Union[int, str], parent_reference=None, ansible_id: Union[str, uuid.UUID, None] = None):
         super().__init__(content_type.id, object_id)
         self.content_type = content_type
         # Since object is remote, we do not have its properties here, so a pointer to the parent can be specified here
         self.parent_reference = parent_reference
+        # The resource UUID (ansible_id) of this remote object. A remote object does not exist in
+        # the local Resource registry, so DAB cannot look its ansible_id up -- the caller, which
+        # received the object from the owning service, is the only source of truth for it. When set,
+        # it is stored verbatim on the created assignment's object_ansible_id field.
+        self.ansible_id = str(ansible_id) if ansible_id is not None else None
         if not hasattr(self, '_meta'):
             # If object is created without a type-specific subclass, do the best we can
             self._meta = StandinMeta(content_type, abstract=True)
