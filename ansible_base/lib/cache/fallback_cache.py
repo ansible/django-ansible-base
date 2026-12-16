@@ -40,8 +40,7 @@ class DABCacheWithFallback(BaseCache):
         self._temp_file = Path().joinpath(self._temp_path, 'gw_primary_cache_failed')
         self.thread_pool = ThreadPoolExecutor()
 
-        if self._temp_file.exists():
-            self._temp_file.unlink()
+        self._temp_file.unlink(missing_ok=True)
 
         self.__initialized = True
 
@@ -106,7 +105,7 @@ class DABCacheWithFallback(BaseCache):
                     self._primary_cache.clear()
                     # Clear the backup cache just incase we need to fall back again (don't want it out of sync)
                     self._fallback_cache.clear()
-                    self._temp_file.unlink()
+                    self._temp_file.unlink(missing_ok=True)
         except Exception:
             pass
         finally:
