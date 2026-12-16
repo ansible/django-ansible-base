@@ -153,7 +153,7 @@ def test_ensure_temp_file_is_removed_on_init():
 
 
 @override_settings(CACHES=cache_settings)
-def test_initialization_succeeds_when_another_worker_removes_marker(tmp_path):
+def test_initialization_succeeds_when_another_worker_removes_marker(tmp_path, monkeypatch):
     temp_file = tmp_path / 'gw_primary_cache_failed'
     temp_file.touch()
     original_unlink = Path.unlink
@@ -163,9 +163,9 @@ def test_initialization_succeeds_when_another_worker_removes_marker(tmp_path):
         return original_unlink(path, *args, **kwargs)
 
     with override_settings(ANSIBLE_BASE_FALLBACK_CACHE_FILE_PATH=tmp_path):
-        with mock.patch.object(Path, 'unlink', unlink_after_another_worker):
-            DABCacheWithFallback._instance = None
-            DABCacheWithFallback(None, {})
+        monkeypatch.setattr(Path, 'unlink', unlink_after_another_worker)
+        monkeypatch.setattr(DABCacheWithFallback, '_instance', None)
+        DABCacheWithFallback(None, {})
 
     assert not temp_file.exists()
 
