@@ -6,7 +6,8 @@ from django.apps import apps
 
 from ansible_base.lib.utils.apps import is_rbac_installed
 from ansible_base.lib.utils.models import get_system_user
-from ansible_base.resource_registry.models.service_identifier import service_id
+from ansible_base.rbac.remote import RemoteObject, has_ansible_id, resolve_object_identifier
+from ansible_base.resource_registry.models import Resource, service_id
 from ansible_base.resource_registry.resource_server import get_resource_server_config
 from ansible_base.resource_registry.service_client import BaseServiceClient
 
@@ -186,8 +187,6 @@ class ResourceAPIClient(BaseServiceClient):
     @staticmethod
     def _set_assignment_object_identifier(assignment, data):
         """Validate serialized IDs before sending either single or bulk grants."""
-        from ansible_base.rbac.remote import resolve_object_identifier
-
         identifier = resolve_object_identifier(assignment.content_type, data.get('object_id'), data.get('object_ansible_id'))
         if assignment.content_type is not None and data.get('object_ansible_id') not in (None, ''):
             data['object_ansible_id'] = identifier
@@ -200,8 +199,6 @@ class ResourceAPIClient(BaseServiceClient):
     @staticmethod
     def _unassignment_object_identifier(content_object):
         """Use the same type policy for single and bulk removals."""
-        from ansible_base.rbac.remote import RemoteObject, has_ansible_id, resolve_object_identifier
-
         if content_object is None:
             return {'object_id': None}
         ct_cls = apps.get_model('dab_rbac', 'DABContentType')
@@ -210,8 +207,6 @@ class ResourceAPIClient(BaseServiceClient):
         if isinstance(content_object, RemoteObject):
             ansible_id = content_object.ansible_id
         elif has_ansible_id(type(content_object)):
-            from ansible_base.resource_registry.models import Resource
-
             ansible_id = Resource.get_resource_for_object(content_object).ansible_id
         identifier = resolve_object_identifier(content_type, content_object.pk, ansible_id)
         data = {'object_id': str(content_object.pk)}
@@ -375,8 +370,6 @@ class ResourceAPIClient(BaseServiceClient):
         }
 
         if hasattr(content_object, '_rbac_object_ansible_id'):
-            from ansible_base.rbac.remote import resolve_object_identifier
-
             ansible_id = resolve_object_identifier(content_type, content_object.pk, content_object._rbac_object_ansible_id)
         else:
             ansible_id = self._unassignment_object_identifier(content_object).get('object_ansible_id')
