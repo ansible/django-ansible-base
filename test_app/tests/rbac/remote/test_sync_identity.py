@@ -122,21 +122,18 @@ def test_remote_uuid_requires_source_pk(admin_api_client, rando, foo_rd):
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize('service', [None, 'foo', 'other'])
-def test_object_deletion_requires_service_identity(admin_api_client, rando, foo_type, foo_rd, service):
-    other_type = DABContentType.objects.create(service='other', app_label=foo_type.app_label, model=foo_type.model)
+def test_object_deletion_selects_app_and_model(admin_api_client, rando, foo_type, foo_rd):
+    other_type = DABContentType.objects.create(service='other', app_label='other_app', model=foo_type.model)
     permission = DABPermission.objects.create(codename='foo_foo', content_type=other_type)
     other_rd = RoleDefinition.objects.create_from_permissions(name='Other foo', permissions=[permission.api_slug], content_type=other_type)
     ansible_id = str(uuid4())
     first = foo_rd.give_permission(rando, RemoteObject(foo_type, 42, ansible_id=ansible_id))
     second = other_rd.give_permission(rando, RemoteObject(other_type, 42, ansible_id=ansible_id))
     data = {'resource_type': f'{foo_type.app_label}.{foo_type.model}', 'resource_pk': '42', 'object_ansible_id': ansible_id}
-    if service is not None:
-        data['resource_service'] = service
     response = admin_api_client.post(get_relative_url('serviceobjectdelete-list'), data, format='json')
-    assert response.status_code == (400 if service is None else 200)
-    assert RoleUserAssignment.objects.filter(pk=first.pk).exists() is (service != 'foo')
-    assert RoleUserAssignment.objects.filter(pk=second.pk).exists() is (service != 'other')
+    assert response.status_code == 200
+    assert not RoleUserAssignment.objects.filter(pk=first.pk).exists()
+    assert RoleUserAssignment.objects.filter(pk=second.pk).exists()
 
 
 @pytest.mark.django_db
@@ -167,7 +164,7 @@ def test_registered_cleanup_never_uses_sender_pk(admin_api_client, rando, organi
     first = org_member_rd.give_permission(rando, organization)
     second = org_member_rd.give_permission(rando, other)
     ct = DABContentType.objects.get_for_model(organization)
-    data = {'resource_service': ct.service, 'resource_type': f'{ct.app_label}.{ct.model}', 'resource_pk': str(other.pk)}
+    data = {'resource_type': f'{ct.app_label}.{ct.model}', 'resource_pk': str(other.pk)}
     if supplied_uuid != 'missing':
         data['object_ansible_id'] = str(organization.resource.ansible_id) if supplied_uuid == 'correct' else str(uuid4())
     response = admin_api_client.post(get_relative_url('serviceobjectdelete-list'), data, format='json')
@@ -189,7 +186,7 @@ def test_registered_cleanup_sends_uuid_after_resource_deletion(organization, res
         client.sync_object_deletion(organization)
     data = request.call_args.kwargs['data']
     assert data['object_ansible_id'] == ansible_id
-    assert data['resource_service'] == 'shared'
+    assert 'resource_service' not in data
 
 
 @pytest.mark.django_db
@@ -198,7 +195,6 @@ def test_remote_cleanup_missing_uuid_does_not_use_pk(admin_api_client, rando, fo
     response = admin_api_client.post(
         get_relative_url('serviceobjectdelete-list'),
         {
-            'resource_service': foo_type.service,
             'resource_type': f'{foo_type.app_label}.{foo_type.model}',
             'resource_pk': '42',
         },

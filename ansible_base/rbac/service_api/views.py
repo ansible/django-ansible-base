@@ -476,7 +476,6 @@ class ServiceObjectDeleteViewSet(viewsets.ViewSet):
 
         Expected request data:
         {
-            "resource_service": "awx",
             "resource_type": "main.inventory",
             "resource_pk": "4"
         }
@@ -493,7 +492,7 @@ class ServiceObjectDeleteViewSet(viewsets.ViewSet):
 
         try:
             # Get the content type
-            content_type = DABContentType.objects.get(service=serializer_data['resource_service'], app_label=app_label, model=model_name)
+            content_type = DABContentType.objects.get(app_label=app_label, model=model_name)
         except DABContentType.DoesNotExist:
             return Response({'error': f'Content type not found: {serializer_data["resource_type"]}'}, status=status.HTTP_400_BAD_REQUEST)
 

@@ -33,7 +33,7 @@ def test_bulk_delete_user_and_team_assignments(admin_api_client, inventory_with_
     ct = permission_registry.content_type_model.objects.get_for_model(inventory)
 
     url = get_relative_url('serviceobjectdelete-list')
-    data = {'resource_service': ct.service, 'resource_type': f'{ct.app_label}.{ct.model}', 'resource_pk': str(inventory.pk)}
+    data = {'resource_type': f'{ct.app_label}.{ct.model}', 'resource_pk': str(inventory.pk)}
 
     # Verify assignments exist before deletion
     user_assignments_before = RoleUserAssignment.objects.filter(object_role__content_type=ct, object_role__object_id=inventory.pk).count()
@@ -76,7 +76,7 @@ def test_delete_nonexistent_resource_assignments(admin_api_client):
     """
     # Use a resource type and ID that has no assignments
     url = get_relative_url('serviceobjectdelete-list')
-    data = {'resource_service': 'aap', 'resource_type': 'test_app.inventory', 'resource_pk': '99999'}  # Non-existent ID
+    data = {'resource_type': 'test_app.inventory', 'resource_pk': '99999'}  # Non-existent ID
 
     response = admin_api_client.post(url, data, format='json')
 
@@ -92,7 +92,7 @@ def test_delete_nonexistent_resource_assignments(admin_api_client):
 def test_invalid_resource_type_format(admin_api_client):
     """Test handling of malformed resource_type parameter"""
     url = get_relative_url('serviceobjectdelete-list')
-    data = {'resource_service': 'aap', 'resource_type': 'invalid-format', 'resource_pk': '123'}  # Missing app_label.model format
+    data = {'resource_type': 'invalid-format', 'resource_pk': '123'}  # Missing app_label.model format
 
     response = admin_api_client.post(url, data, format='json')
     assert response.status_code == 400
@@ -107,7 +107,7 @@ def test_invalid_resource_type_format(admin_api_client):
 def test_invalid_resource_pk_format(admin_api_client):
     """Test handling of invalid resource_pk parameter"""
     url = get_relative_url('serviceobjectdelete-list')
-    data = {'resource_service': 'aap', 'resource_type': 'test_app.inventory', 'resource_pk': 'not-a-number'}  # Invalid for integer PK
+    data = {'resource_type': 'test_app.inventory', 'resource_pk': 'not-a-number'}  # Invalid for integer PK
 
     # Service doesn't validate PK format - it just returns 0 deletions for non-existent objects
     response = admin_api_client.post(url, data, format='json')
@@ -115,7 +115,7 @@ def test_invalid_resource_pk_format(admin_api_client):
     assert response.json()['deleted_count'] == 0
 
     # Test missing resource_pk
-    data = {'resource_service': 'aap', 'resource_type': 'test_app.inventory'}
+    data = {'resource_type': 'test_app.inventory'}
     response = admin_api_client.post(url, data, format='json')
     assert response.status_code == 400
 
@@ -124,7 +124,7 @@ def test_invalid_resource_pk_format(admin_api_client):
 def test_unknown_content_type(admin_api_client):
     """Test handling of non-existent content type"""
     url = get_relative_url('serviceobjectdelete-list')
-    data = {'resource_service': 'aap', 'resource_type': 'nonexistent.model', 'resource_pk': '123'}
+    data = {'resource_type': 'nonexistent.model', 'resource_pk': '123'}
 
     response = admin_api_client.post(url, data, format='json')
     assert response.status_code == 400
@@ -138,7 +138,7 @@ def test_only_user_assignments_deleted(admin_api_client, inventory, rando, inv_r
 
     ct = permission_registry.content_type_model.objects.get_for_model(inventory)
     url = get_relative_url('serviceobjectdelete-list')
-    data = {'resource_service': ct.service, 'resource_type': f'{ct.app_label}.{ct.model}', 'resource_pk': str(inventory.pk)}
+    data = {'resource_type': f'{ct.app_label}.{ct.model}', 'resource_pk': str(inventory.pk)}
 
     response = admin_api_client.post(url, data, format='json')
     assert response.status_code == 200
@@ -157,7 +157,7 @@ def test_only_team_assignments_deleted(admin_api_client, inventory, team, inv_rd
 
     ct = permission_registry.content_type_model.objects.get_for_model(inventory)
     url = get_relative_url('serviceobjectdelete-list')
-    data = {'resource_service': ct.service, 'resource_type': f'{ct.app_label}.{ct.model}', 'resource_pk': str(inventory.pk)}
+    data = {'resource_type': f'{ct.app_label}.{ct.model}', 'resource_pk': str(inventory.pk)}
 
     response = admin_api_client.post(url, data, format='json')
     assert response.status_code == 200
@@ -180,7 +180,6 @@ def test_organization_resource_cleanup(admin_api_client, organization, rando, or
     ct = permission_registry.content_type_model.objects.get_for_model(organization)
     url = get_relative_url('serviceobjectdelete-list')
     data = {
-        'resource_service': ct.service,
         'resource_type': f'{ct.app_label}.{ct.model}',
         'resource_pk': str(organization.pk),
         'object_ansible_id': str(organization.resource.ansible_id),
@@ -204,7 +203,7 @@ def test_response_message_formatting(admin_api_client, inventory_with_assignment
 
     ct = permission_registry.content_type_model.objects.get_for_model(inventory)
     url = get_relative_url('serviceobjectdelete-list')
-    data = {'resource_service': ct.service, 'resource_type': f'{ct.app_label}.{ct.model}', 'resource_pk': str(inventory.pk)}
+    data = {'resource_type': f'{ct.app_label}.{ct.model}', 'resource_pk': str(inventory.pk)}
 
     response = admin_api_client.post(url, data, format='json')
     assert response.status_code == 200

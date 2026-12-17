@@ -4192,7 +4192,6 @@ paths:
 
         Expected request data:
         {
-            "resource_service": "awx",
             "resource_type": "main.inventory",
             "resource_pk": "4"
         }
@@ -7902,18 +7901,14 @@ components:
       - service_type
     ServiceObjectDeleteRequest:
       type: object
-      description: A source PK is meaningful only within an explicit service and model.
+      description: Identify the target model and object for assignment cleanup.
       properties:
-        resource_service:
-          type: string
-          description: Service namespace of the object, as recorded on its DAB content
-            type.
         resource_type:
           type: string
           description: Object model as app_label.model.
         resource_pk:
           type: string
-          description: Primary key in the specified service and model.
+          description: Primary key of the specified model.
         object_ansible_id:
           type: string
           format: uuid
@@ -7922,7 +7917,6 @@ components:
             over resource_pk.
       required:
       - resource_pk
-      - resource_service
       - resource_type
     ServiceRoleTeamAssignment:
       type: object

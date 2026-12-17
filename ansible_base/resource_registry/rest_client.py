@@ -364,7 +364,6 @@ class ResourceAPIClient(BaseServiceClient):
         content_type = DABContentType.objects.get_for_model(content_object)
 
         data = {
-            'resource_service': content_type.service,
             'resource_type': f'{content_type.app_label}.{content_type.model}',
             'resource_pk': str(content_object.pk),  # Convert pk to string for JSON serialization
         }
