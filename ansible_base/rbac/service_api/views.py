@@ -481,8 +481,6 @@ class ServiceObjectDeleteViewSet(viewsets.ViewSet):
             "resource_pk": "4"
         }
         """
-        from ..models import DABContentType
-
         serializer = service_serializers.ServiceObjectDeleteRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         serializer_data = serializer.validated_data
