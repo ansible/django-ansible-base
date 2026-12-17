@@ -550,3 +550,26 @@ def test_sync_unassignment_missing_registered_resource_never_uses_pk(resource_cl
             else:
                 resource_client.sync_unassignment(rd, user, obj)
     request.assert_not_called()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('bulk', [False, True])
+@pytest.mark.parametrize('operation', ['give', 'remove'])
+def test_remote_sync_requires_supplied_uuid(resource_client, user, foo_type, bulk, operation):
+    from ansible_base.rbac.remote import RemoteObject
+
+    rd = RoleDefinition.objects.create(name='Remote Missing UUID', content_type=foo_type, managed=True)
+    obj = RemoteObject(foo_type, 42)
+    assignment = rd.give_permission(user, obj)
+    with patch.object(resource_client, '_make_request') as request:
+        with pytest.raises(ValueError, match='required object_ansible_id'):
+            if operation == 'give':
+                if bulk:
+                    resource_client.sync_assignments([assignment])
+                else:
+                    resource_client.sync_assignment(assignment)
+            elif bulk:
+                resource_client.sync_unassignments([(rd, user, obj)])
+            else:
+                resource_client.sync_unassignment(rd, user, obj)
+    request.assert_not_called()

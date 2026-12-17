@@ -157,7 +157,7 @@ def test_resolve_object_ansible_id(model_name, stored_id, django_assert_num_quer
         assert f'{model_name} 999 is missing its required object_ansible_id, skipping assignment.' in caplog.text
 
 
-@pytest.mark.parametrize('stored_id,expected', [(None, '42'), ('remote-uuid', 'remote-uuid')])
+@pytest.mark.parametrize('stored_id,expected', [(None, _SKIP), ('', _SKIP), ('remote-uuid', 'remote-uuid')])
 def test_resolve_object_ansible_id_remote(stored_id, expected):
     ct = mock.Mock(is_remote=True)
     assignment = mock.Mock(object_id='42', content_type=ct, object_ansible_id=stored_id)
@@ -484,6 +484,18 @@ def test_registered_uuid_pk_is_not_a_resource_uuid(organization):
     rd = RoleDefinition.objects.create(name='Registered UUID role', content_type=DABContentType.objects.get_for_model(obj), managed=True)
     at = AssignmentTuple('unused', str(obj.pk), rd.name, 'user')
     # Model a registered type with a UUID primary key distinct from its Resource UUID.
-    with mock.patch('ansible_base.rbac.role_sync_utils.object_ansible_id_expected_for_content_type', return_value=True):
+    with mock.patch('ansible_base.rbac.role_sync_utils.object_id_fallback_allowed_for_content_type', return_value=False):
         with pytest.raises(Resource.DoesNotExist):
             get_content_object(rd, at)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('identifier', ['42', '00000000-0000-0000-0000-000000000042'])
+def test_remote_identifier_never_resolves_to_local_object(identifier, django_assert_num_queries):
+    from ansible_base.rbac.models import DABContentType
+
+    ct = DABContentType.objects.create(service='remote', app_label='remote', model='target', pk_field_type='integer')
+    rd = mock.Mock(content_type=ct)
+    at = AssignmentTuple('unused', identifier, 'remote role', 'user')
+    with django_assert_num_queries(0), pytest.raises(ValueError, match='Cannot resolve remote type'):
+        get_content_object(rd, at)

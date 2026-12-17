@@ -9,7 +9,7 @@ from django.core.exceptions import ValidationError
 from django.db.models import Q
 
 from ansible_base.lib.utils.apps import is_rbac_installed
-from ansible_base.rbac.remote import object_ansible_id_expected_for_content_type, resolve_object_identifier
+from ansible_base.rbac.remote import object_id_fallback_allowed_for_content_type, resolve_object_identifier
 from ansible_base.resource_registry.models import Resource
 
 logger = logging.getLogger('ansible_base.rbac.role_sync_utils')
@@ -65,10 +65,12 @@ def get_content_object(role_definition, assignment_tuple: AssignmentTuple) -> An
         raise ValueError("get_content_object requires a role_definition with a content_type")
     identifier = assignment_tuple.ansible_id_or_pk
     expected_ct = role_definition.content_type
+    if expected_ct.is_remote:
+        raise ValueError(f"Cannot resolve remote type {expected_ct.model} to a local object")
     model = expected_ct.model_class()
     # The type selects the namespace. A failed UUID lookup must never select
     # an unrelated object whose local primary key happens to match the input.
-    if object_ansible_id_expected_for_content_type(expected_ct):
+    if not object_id_fallback_allowed_for_content_type(expected_ct):
         obj = Resource.objects.get(
             ansible_id=identifier,
             content_type__app_label=expected_ct.app_label,
@@ -113,8 +115,8 @@ _SKIP = object()
 def _resolve_object_ansible_id(assignment):
     """Read the stored object ID, skipping missing IDs on synchronized types.
 
-    Global assignments have no object identifier. Types that do not expect an
-    ansible_id fall back to their raw primary key when no stored ID is available.
+    Global assignments have no object identifier. Only known local, unregistered
+    types may fall back to their primary key when no stored ID is available.
     """
     try:
         return resolve_object_identifier(assignment.content_type, assignment.object_id, assignment.object_ansible_id)
