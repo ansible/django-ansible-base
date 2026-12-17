@@ -1024,10 +1024,10 @@ def test_create_api_client_missing_service_path():
 
 
 @pytest.mark.django_db
-def test_get_ansible_id_or_pk_for_organization():
-    """Test get_ansible_id_or_pk returns ansible_id for organization assignments."""
+def test_resolve_object_identifier_for_organization():
+    """Test resolve_object_identifier returns ansible_id for organization assignments."""
     from ansible_base.rbac.models import DABContentType, RoleDefinition
-    from ansible_base.resource_registry.tasks.sync import get_ansible_id_or_pk
+    from ansible_base.rbac.remote import resolve_object_identifier
     from test_app.models import Organization, User
 
     # Create an organization with resource
@@ -1040,16 +1040,16 @@ def test_get_ansible_id_or_pk_for_organization():
     user = User.objects.create(username='testuser', email='test@example.com')
     assignment = role_def.give_permission(user, org)
 
-    # Test get_ansible_id_or_pk
-    result = get_ansible_id_or_pk(assignment)
+    # Test resolve_object_identifier
+    result = resolve_object_identifier(assignment.content_type, assignment.object_id, assignment.object_ansible_id)
     assert result == str(org_resource.ansible_id)
 
 
 @pytest.mark.django_db
-def test_get_ansible_id_or_pk_for_team():
-    """Test get_ansible_id_or_pk returns ansible_id for team assignments."""
+def test_resolve_object_identifier_for_team():
+    """Test resolve_object_identifier returns ansible_id for team assignments."""
     from ansible_base.rbac.models import DABContentType, RoleDefinition
-    from ansible_base.resource_registry.tasks.sync import get_ansible_id_or_pk
+    from ansible_base.rbac.remote import resolve_object_identifier
     from test_app.models import Organization, Team, User
 
     # Create a team with resource
@@ -1063,16 +1063,16 @@ def test_get_ansible_id_or_pk_for_team():
     user = User.objects.create(username='testuser', email='test@example.com')
     assignment = role_def.give_permission(user, team)
 
-    # Test get_ansible_id_or_pk
-    result = get_ansible_id_or_pk(assignment)
+    # Test resolve_object_identifier
+    result = resolve_object_identifier(assignment.content_type, assignment.object_id, assignment.object_ansible_id)
     assert result == str(team_resource.ansible_id)
 
 
 @pytest.mark.django_db
-def test_get_ansible_id_or_pk_raises_for_missing_resource():
-    """Test get_ansible_id_or_pk raises RuntimeError when organization has no Resource."""
+def test_resolve_object_identifier_raises_for_missing_resource():
+    """Test resolve_object_identifier raises ValueError when organization has no Resource."""
     from ansible_base.rbac.models import DABContentType, RoleDefinition
-    from ansible_base.resource_registry.tasks.sync import get_ansible_id_or_pk
+    from ansible_base.rbac.remote import resolve_object_identifier
     from test_app.models import Organization, User
 
     # Create an organization
@@ -1087,16 +1087,16 @@ def test_get_ansible_id_or_pk_raises_for_missing_resource():
     user = User.objects.create(username='testuser', email='test@example.com')
     assignment = role_def.give_permission(user, org)
 
-    # Test get_ansible_id_or_pk raises
-    with pytest.raises(RuntimeError, match="organization .* is missing its required object_ansible_id"):
-        get_ansible_id_or_pk(assignment)
+    # Test resolve_object_identifier raises
+    with pytest.raises(ValueError, match="organization .* is missing its required object_ansible_id"):
+        resolve_object_identifier(assignment.content_type, assignment.object_id, assignment.object_ansible_id)
 
 
 @pytest.mark.django_db
 def test_get_content_object_for_organization():
     """Test get_content_object retrieves organization by ansible_id."""
     from ansible_base.rbac.models import DABContentType, RoleDefinition
-    from ansible_base.resource_registry.tasks.sync import get_content_object
+    from ansible_base.rbac.role_sync_utils import get_content_object
     from test_app.models import Organization
 
     # Create an organization
@@ -1122,7 +1122,7 @@ def test_get_content_object_for_organization():
 def test_get_content_object_for_team():
     """Test get_content_object retrieves team by ansible_id."""
     from ansible_base.rbac.models import DABContentType, RoleDefinition
-    from ansible_base.resource_registry.tasks.sync import get_content_object
+    from ansible_base.rbac.role_sync_utils import get_content_object
     from test_app.models import Organization, Team
 
     # Create a team
@@ -1296,10 +1296,10 @@ def test_assignment_tuple_equality_comparison():
 
 
 @pytest.mark.django_db
-def test_get_ansible_id_or_pk_for_non_org_team():
-    """Test get_ansible_id_or_pk returns object_id for non-org/team models."""
+def test_resolve_object_identifier_for_unregistered_type():
+    """Unregistered local types may use their primary key."""
     from ansible_base.rbac.models import DABContentType, RoleDefinition
-    from ansible_base.resource_registry.tasks.sync import get_ansible_id_or_pk
+    from ansible_base.rbac.remote import resolve_object_identifier
     from test_app.models import Inventory, Organization
 
     # Create inventory (not org/team)
@@ -1314,7 +1314,7 @@ def test_get_ansible_id_or_pk_for_non_org_team():
     assignment = role_def.give_permission(user, inventory)
 
     # Should return object_id (pk) instead of ansible_id
-    result = get_ansible_id_or_pk(assignment)
+    result = resolve_object_identifier(assignment.content_type, assignment.object_id, assignment.object_ansible_id)
     assert result == str(inventory.pk)
 
 
@@ -1322,7 +1322,7 @@ def test_get_ansible_id_or_pk_for_non_org_team():
 def test_get_content_object_for_non_org_team():
     """Test get_content_object retrieves non-org/team objects by pk."""
     from ansible_base.rbac.models import DABContentType, RoleDefinition
-    from ansible_base.resource_registry.tasks.sync import (
+    from ansible_base.rbac.role_sync_utils import (
         AssignmentTuple,
         get_content_object,
     )

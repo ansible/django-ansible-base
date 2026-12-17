@@ -18,7 +18,6 @@ __all__ = [
     'AssignmentTuple',
     'create_local_assignment',
     'delete_local_assignment',
-    'get_ansible_id_or_pk',
     'get_content_object',
     'get_local_assignments',
 ]
@@ -45,16 +44,6 @@ class AssignmentTuple:
             and self.role_definition_name == other.role_definition_name
             and self.assignment_type == other.assignment_type
         )
-
-
-def get_ansible_id_or_pk(assignment) -> str | None:
-    """Read the stored identifier using the target type's synchronization rules."""
-    if not is_rbac_installed():
-        raise RuntimeError("get_ansible_id_or_pk requires ansible_base.rbac to be installed")
-    try:
-        return resolve_object_identifier(assignment.content_type, assignment.object_id, assignment.object_ansible_id)
-    except (TypeError, ValueError, ValidationError) as exc:
-        raise RuntimeError(str(exc)) from exc
 
 
 def get_content_object(role_definition, assignment_tuple: AssignmentTuple) -> Any:

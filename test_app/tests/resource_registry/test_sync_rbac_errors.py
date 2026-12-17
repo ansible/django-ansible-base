@@ -69,36 +69,16 @@ class TestSyncWithoutRBAC:
         with pytest.raises(RuntimeError, match="create_local_assignment requires ansible_base.rbac to be installed"):
             sync.create_local_assignment(assignment)
 
-    def test_get_ansible_id_or_pk_raises_error(self):
-        """Test that get_ansible_id_or_pk raises error when rbac not available."""
-        import importlib
-
-        from ansible_base.resource_registry.tasks import sync
-
-        importlib.reload(sync)
-
-        # Create a mock assignment object
-        class MockAssignment:
-            content_type = None
-            object_id = None
-
-        with pytest.raises(RuntimeError, match="get_ansible_id_or_pk requires ansible_base.rbac to be installed"):
-            sync.get_ansible_id_or_pk(MockAssignment())
-
     def test_get_content_object_raises_error(self):
         """Test that get_content_object raises error when rbac not available."""
-        import importlib
-
-        from ansible_base.resource_registry.tasks import sync
-
-        importlib.reload(sync)
+        from ansible_base.rbac import role_sync_utils
 
         # Create a mock role_definition
         class MockRoleDefinition:
             class content_type:
                 model = 'organization'
 
-        assignment = sync.AssignmentTuple(
+        assignment = role_sync_utils.AssignmentTuple(
             actor_ansible_id="test-id",
             ansible_id_or_pk="obj-id",
             role_definition_name="test-role",
@@ -106,4 +86,4 @@ class TestSyncWithoutRBAC:
         )
 
         with pytest.raises(RuntimeError, match="get_content_object requires ansible_base.rbac to be installed"):
-            sync.get_content_object(MockRoleDefinition(), assignment)
+            role_sync_utils.get_content_object(MockRoleDefinition(), assignment)
