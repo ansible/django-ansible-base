@@ -156,21 +156,30 @@ def test_signal_models_follow_current_registry(monkeypatch):
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize('supplied_uuid', ['correct', 'unknown', 'missing'])
-def test_registered_cleanup_never_uses_sender_pk(admin_api_client, rando, organization, org_member_rd, supplied_uuid):
+@pytest.mark.parametrize('actor_type', ['user', 'team'])
+@pytest.mark.parametrize('supplied_uuid', ['correct', 'unknown', 'missing', 'null'])
+def test_registered_cleanup_matches_pk_or_uuid(admin_api_client, rando, team, organization, org_member_rd, supplied_uuid, actor_type, settings):
     from test_app.models import Organization
 
+    settings.ANSIBLE_BASE_ALLOW_TEAM_ORG_PERMS = True
+    settings.ANSIBLE_BASE_ALLOW_TEAM_ORG_MEMBER = True
+    actor = rando if actor_type == 'user' else team
+    assignment_model = RoleUserAssignment if actor_type == 'user' else RoleTeamAssignment
     other = Organization.objects.create(name='Another cleanup target')
-    first = org_member_rd.give_permission(rando, organization)
-    second = org_member_rd.give_permission(rando, other)
+    unrelated = Organization.objects.create(name='Unrelated cleanup target')
+    first = org_member_rd.give_permission(actor, organization)
+    second = org_member_rd.give_permission(actor, other)
+    untouched = org_member_rd.give_permission(actor, unrelated)
+    assignment_model.objects.filter(pk=untouched.pk).update(object_ansible_id=None)
     ct = DABContentType.objects.get_for_model(organization)
     data = {'resource_type': f'{ct.app_label}.{ct.model}', 'resource_pk': str(other.pk)}
     if supplied_uuid != 'missing':
-        data['object_ansible_id'] = str(organization.resource.ansible_id) if supplied_uuid == 'correct' else str(uuid4())
+        data['object_ansible_id'] = None if supplied_uuid == 'null' else str(organization.resource.ansible_id) if supplied_uuid == 'correct' else str(uuid4())
     response = admin_api_client.post(get_relative_url('serviceobjectdelete-list'), data, format='json')
-    assert response.status_code == (400 if supplied_uuid == 'missing' else 200)
-    assert RoleUserAssignment.objects.filter(pk=first.pk).exists() is (supplied_uuid != 'correct')
-    assert RoleUserAssignment.objects.filter(pk=second.pk).exists()
+    assert response.status_code == 200
+    assert assignment_model.objects.filter(pk=first.pk).exists() is (supplied_uuid != 'correct')
+    assert not assignment_model.objects.filter(pk=second.pk).exists()
+    assert assignment_model.objects.filter(pk=untouched.pk).exists()
 
 
 @pytest.mark.django_db
@@ -190,7 +199,7 @@ def test_registered_cleanup_sends_uuid_after_resource_deletion(organization, res
 
 
 @pytest.mark.django_db
-def test_remote_cleanup_missing_uuid_does_not_use_pk(admin_api_client, rando, foo_type, foo_rd):
+def test_remote_cleanup_accepts_pk_only(admin_api_client, rando, foo_type, foo_rd):
     assignment = foo_rd.give_permission(rando, RemoteObject(foo_type, 42))
     response = admin_api_client.post(
         get_relative_url('serviceobjectdelete-list'),
@@ -200,5 +209,21 @@ def test_remote_cleanup_missing_uuid_does_not_use_pk(admin_api_client, rando, fo
         },
         format='json',
     )
-    assert response.status_code == 400
-    assert RoleUserAssignment.objects.filter(pk=assignment.pk).exists()
+    assert response.status_code == 200
+    assert not RoleUserAssignment.objects.filter(pk=assignment.pk).exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('remote', [False, True])
+def test_cleanup_client_sends_pk_without_uuid(organization, foo_type, remote):
+    from ansible_base.resource_registry.models import Resource
+
+    obj = RemoteObject(foo_type, 42) if remote else organization
+    if not remote:
+        Resource.get_resource_for_object(obj).delete()
+    client = ResourceAPIClient('https://unused.example', '/service-index/')
+    with patch.object(client, '_make_request', return_value=Mock(status_code=200)) as request:
+        client.sync_object_deletion(obj)
+    data = request.call_args.kwargs['data']
+    assert data['resource_pk'] == str(obj.pk)
+    assert 'object_ansible_id' not in data

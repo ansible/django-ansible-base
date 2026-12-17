@@ -7,8 +7,6 @@ summary: >-
   Service-index assignment requests preserve object_ansible_id alongside the source
   object_id for remote objects. Local UUID lookup validates the role's object type,
   and missing local objects are rejected instead of becoming remote stand-ins.
-  Cleanup uses object_ansible_id for registered or remote targets and never falls
-  back to a primary key when that UUID is missing or unmatched.
 endpoint:
   - /api/v1/service-index/role-user-assignments/assign/
   - /api/v1/service-index/role-team-assignments/assign/
@@ -18,10 +16,8 @@ endpoint:
   - /api/v1/service-index/role-team-assignments/unassign/
   - /api/v1/service-index/role-user-assignments/bulk-unassign/
   - /api/v1/service-index/role-team-assignments/bulk-unassign/
-  - /api/v1/service-index/object-delete/
 migration: >-
-  Update cleanup senders to include object_ansible_id for registered or remote
-  targets before upgrading receivers. Send both object_id and object_ansible_id when
+  Send both object_id and object_ansible_id when
   the receiver represents the target remotely; a local receiver resolves the UUID
   and ignores the sender's primary key. Retry local assignments after their target
   resources exist. Remote objects without UUIDs remain ineligible for generic

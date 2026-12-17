@@ -1,0 +1,11 @@
+title: Accept optional UUIDs in object-deletion cleanup
+type:
+  - changed
+breaking: false
+summary: >-
+  Object-deletion requests optionally accept object_ansible_id. Within the
+  specified app/model, cleanup deletes assignments matching either resource_pk
+  or the supplied UUID. Existing PK-only requests remain supported for local
+  and remote types. Senders include the UUID when available.
+endpoint:
+  - /api/v1/service-index/object-delete/
