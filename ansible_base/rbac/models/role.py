@@ -30,7 +30,7 @@ from ansible_base.rbac.sync import maybe_reverse_sync_assignment
 from ansible_base.rbac.validators import validate_permissions_for_model
 from ansible_base.resource_registry.fields import AnsibleResourceField
 
-from ..remote import GenericObject, RemoteObject, StandInPK
+from ..remote import GenericObject, RemoteObject, StandInPK, has_ansible_id
 from .content_type import DABContentType
 from .fields import FederatedForeignKey
 
@@ -472,11 +472,8 @@ class RoleDefinition(CommonModel):
     @property
     def ignore_relations(self):
         "If the RoleDefinition model is not registered with resource registry then do not reference related resource"
-        if 'ansible_base.resource_registry' in settings.INSTALLED_APPS:
-            from ansible_base.resource_registry.registry import get_registry
-
-            if 'dab_rbac.RoleDefinition' not in get_registry().registry:
-                return self._base_ignore_relations + ['resource']
+        if not has_ansible_id(type(self)):
+            return self._base_ignore_relations + ['resource']
 
         return self._base_ignore_relations
 

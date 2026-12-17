@@ -190,6 +190,16 @@ def maybe_reverse_sync_unassignment(role_definition, actor, content_object):
         raise
 
 
+def maybe_reverse_sync_unassignments(operations):
+    """Reverse-sync removals using the objects captured before local deletion."""
+    operations = [operation for operation in operations if reverse_sync_enabled_all_conditions(operation[0])]
+    if not operations:
+        return
+    from ansible_base.resource_registry.utils.sync_to_resource_server import get_current_user_resource_client
+
+    get_current_user_resource_client().sync_unassignments(operations)
+
+
 def maybe_reverse_sync_object_deletion(content_object):
     """Trigger reverse-sync for object deletion to clean up orphaned role assignments.
     This is called when a resource with object-level role assignments is deleted.

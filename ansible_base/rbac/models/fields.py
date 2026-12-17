@@ -1,3 +1,5 @@
+from copy import copy
+
 from django.contrib.contenttypes.fields import GenericForeignKey as DjangoGenericForeignKey
 from django.core import checks
 from django.core.exceptions import FieldDoesNotExist, ObjectDoesNotExist
@@ -73,13 +75,22 @@ class FederatedForeignKey(DjangoGenericForeignKey):
         rel_obj = self.get_cached_value(instance, default=None)
 
         if self._should_use_cached_object(instance, rel_obj, ct_id):
-            return rel_obj
+            return self._with_assignment_identity(instance, rel_obj)
 
         if self._is_cached_object_valid(rel_obj, ct_id, pk_val):
-            return rel_obj
+            return self._with_assignment_identity(instance, rel_obj)
 
         rel_obj = self._fetch_related_object(ct_id, pk_val)
         self.set_cached_value(instance, rel_obj)
+        return self._with_assignment_identity(instance, rel_obj)
+
+    @staticmethod
+    def _with_assignment_identity(instance, rel_obj):
+        if isinstance(rel_obj, RemoteObject) and hasattr(instance, 'object_ansible_id'):
+            # Prefetch can share a stand-in across assignments; its UUID belongs to this row.
+            rel_obj = copy(rel_obj)
+            value = instance.object_ansible_id
+            rel_obj.ansible_id = str(value) if value is not None else None
         return rel_obj
 
     def _get_field_values(self, instance):

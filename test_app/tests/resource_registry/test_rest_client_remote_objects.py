@@ -83,7 +83,7 @@ class TestRestClientRemoteObjects:
             assert data_dict['role_definition'] == "test-role"
             assert data_dict['team_ansible_id'] == "test-team-id"
             assert data_dict['object_ansible_id'] == '00000000-0000-0000-0000-000000000042'
-            assert 'object_id' not in data_dict
+            assert data_dict['object_id'] == '42'
 
     def test_isinstance_check_for_remote_object(self, foo_type):
         """Test that isinstance check correctly identifies RemoteObject instances."""

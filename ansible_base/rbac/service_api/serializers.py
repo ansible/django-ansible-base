@@ -1,5 +1,3 @@
-import logging
-
 from crum import impersonate
 from django.core.exceptions import ObjectDoesNotExist
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -10,16 +8,14 @@ from rest_framework import serializers
 from ..api.fields import ActorAnsibleIdField
 from ..models import DABContentType, DABPermission, RoleDefinition, RoleTeamAssignment, RoleUserAssignment
 from ..policies import check_content_obj_permission
-from ..remote import RemoteObject
-
-logger = logging.getLogger('ansible_base.rbac.service_api.serializers')
+from ..remote import UNRESOLVED
 
 
 class ObjectAnsibleIdField(serializers.Field):
     """
     Field for the cached assignment object_ansible_id.
 
-    For writes, converts an ansible_id to object_id for internal use.
+    For writes, retain the UUID until the role determines its object type.
     """
 
     def to_representation(self, obj):
@@ -31,17 +27,47 @@ class ObjectAnsibleIdField(serializers.Field):
         return instance
 
     def to_internal_value(self, value):
-        """Convert object_ansible_id to object_id for internal use"""
-        if not value:
-            return None
+        return serializers.UUIDField(allow_null=True).to_internal_value(value) if value else None
 
+
+def resolve_assignment_object(role_definition, data):
+    """Resolve local UUIDs by type; preserve a remote service's PK and UUID together."""
+    ct = role_definition.content_type
+    if ct is None:
+        return None
+    object_id = data.get('object_id')
+    ansible_id = data.get('object_ansible_id')
+    model = ct.model_class()
+    if ct.is_remote:
+        if object_id in (None, ''):
+            raise serializers.ValidationError({'object_id': 'A remote object requires its source primary key, even when a UUID is supplied.'})
+        try:
+            return model(
+                content_type=ct,
+                object_id=object_id,
+                parent_reference=data.get('parent_reference') or None,
+                ansible_id=ansible_id if ansible_id is not None else UNRESOLVED,
+            )
+        except (ValueError, TypeError, DjangoValidationError) as exc:
+            raise serializers.ValidationError({'object_id': 'Invalid primary key for this object type.'}) from exc
+
+    if ansible_id is not None:
         from ansible_base.resource_registry.models import Resource
 
+        # A sender's PK belongs to the sender. Only the UUID selects a local target.
         try:
-            resource = Resource.objects.get(ansible_id=value)
-            return resource.object_id
+            resource = Resource.objects.get(
+                ansible_id=ansible_id,
+                content_type__app_label=model._meta.concrete_model._meta.app_label,
+                content_type__model=model._meta.concrete_model._meta.model_name,
+            )
         except Resource.DoesNotExist:
-            raise serializers.ValidationError("Resource with this ansible_id does not exist.")
+            raise serializers.ValidationError({'object_ansible_id': 'Resource with this ansible_id and object type does not exist.'})
+        object_id = resource.object_id
+    try:
+        return model.objects.get(pk=object_id)
+    except (model.DoesNotExist, ValueError, TypeError, DjangoValidationError) as exc:
+        raise serializers.ValidationError({'object_id': 'Object does not exist for this object type.'}) from exc
 
 
 class DABContentTypeSerializer(serializers.ModelSerializer):
@@ -96,16 +122,14 @@ class BaseAssignmentSerializer(serializers.ModelSerializer):
         return ''
 
     def validate(self, attrs):
-        """The object_id vs ansible_id is the only dual-write case, where we have to accept either
-
-        So this does the mutual validation to assure we have sufficient data.
-        """
+        """Resolve the role's target while retaining the source UUID and remote PK."""
         parent_reference = self._current_input_data.get('parent_reference', '')
         if parent_reference is None:
             parent_reference = ''
         if not isinstance(parent_reference, str):
             raise serializers.ValidationError({'parent_reference': 'Must be a string.'})
         attrs['parent_reference'] = parent_reference
+        attrs['_content_object'] = None
         rd = attrs['role_definition']
         has_object_id = 'object_id' in attrs and attrs['object_id']
         has_object_ansible_id = 'object_ansible_id' in attrs and attrs['object_ansible_id']
@@ -113,10 +137,9 @@ class BaseAssignmentSerializer(serializers.ModelSerializer):
         if rd.content_type_id:
             if not self.partial and not has_object_id and not has_object_ansible_id:
                 raise serializers.ValidationError("You must provide either 'object_id' or 'object_ansible_id'.")
-            # If object_ansible_id was provided and converted, use that for object_id
-            # Prioritize object_ansible_id when both are provided (defensive behavior)
-            if has_object_ansible_id:
-                attrs['object_id'] = attrs['object_ansible_id']
+            obj = resolve_assignment_object(rd, attrs)
+            attrs['object_id'] = str(obj.pk)
+            attrs['_content_object'] = obj
         else:
             if has_object_id or has_object_ansible_id:
                 raise serializers.ValidationError("Can not provide either 'object_id' or 'object_ansible_id' for system role")
@@ -145,7 +168,6 @@ class BaseAssignmentSerializer(serializers.ModelSerializer):
         rd = validated_data['role_definition']
         actor = validated_data[self.actor_field]
         requesting_user = self.context['view'].request.user
-        parent_reference = validated_data.get('parent_reference', '')
 
         as_user = None
         if 'created_by' in validated_data:
@@ -154,21 +176,7 @@ class BaseAssignmentSerializer(serializers.ModelSerializer):
         # Unlike the public view, the action is attributed to the specified user in data
         with impersonate(as_user):
 
-            object_id = validated_data.get('object_id')
-            obj = None
-            if object_id:
-                model = rd.content_type.model_class()
-
-                if issubclass(model, RemoteObject):
-                    obj = model(content_type=rd.content_type, object_id=object_id, parent_reference=parent_reference or None)
-                else:
-                    try:
-                        obj = model.objects.get(pk=object_id)
-                    except (model.DoesNotExist, ValueError, TypeError, DjangoValidationError):
-                        logger.info("Object pk=%s not found locally for %s, using RemoteObject fallback", object_id, model.__name__)
-                        obj = RemoteObject(content_type=rd.content_type, object_id=object_id, parent_reference=parent_reference or None)
-
-            # Validators not ran, because this should be an internal action
+            obj = validated_data.get('_content_object')
 
             if rd.content_type:
                 # Object role assignment
@@ -301,3 +309,14 @@ class BulkRoleUnassignmentResponseSerializer(serializers.Serializer):
 
     deleted = serializers.IntegerField()
     missing = serializers.IntegerField()
+
+
+class ServiceObjectDeleteRequestSerializer(serializers.Serializer):
+    """A source PK is meaningful only within an explicit service and model."""
+
+    resource_service = serializers.CharField(help_text='Service namespace of the object, as recorded on its DAB content type.')
+    resource_type = serializers.CharField(help_text='Object model as app_label.model.')
+    resource_pk = serializers.CharField(help_text='Primary key in the specified service and model.')
+    object_ansible_id = serializers.UUIDField(
+        required=False, allow_null=True, help_text='Required for registered or remote targets; takes precedence over resource_pk.'
+    )
