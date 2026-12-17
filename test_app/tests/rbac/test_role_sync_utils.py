@@ -2,12 +2,12 @@ from unittest import mock
 
 import pytest
 
+from ansible_base.rbac.remote import resolve_object_identifier
 from ansible_base.rbac.role_sync_utils import (
     _SKIP,
     AssignmentTuple,
     _collect_assignment_tuples,
     _resolve_object_ansible_id,
-    get_ansible_id_or_pk,
     get_content_object,
     get_local_assignments,
 )
@@ -385,25 +385,6 @@ def test_get_local_assignments_bounded_query_count():
     assert len(ctx.captured_queries) < 15, f"Expected bounded queries but got {len(ctx.captured_queries)}. " "This suggests N+1 query regression."
 
 
-# ---------------------------------------------------------------------------
-# Backward compatibility — imports from sync.py still work
-# ---------------------------------------------------------------------------
-
-
-def test_backward_compat_imports():
-    from ansible_base.resource_registry.tasks.sync import (  # noqa: F401
-        AssignmentTuple,
-        RemoteAssignmentFetcher,
-        RemoteAssignmentResult,
-        create_local_assignment,
-        delete_local_assignment,
-        get_ansible_id_or_pk,
-        get_content_object,
-        get_local_assignments,
-        get_remote_assignments,
-    )
-
-
 @pytest.mark.django_db
 def test_collect_assignment_tuples_uses_stored_id_without_object_resource(organization, rando, django_assert_num_queries):
     from ansible_base.rbac.models import DABContentType, RoleDefinition, RoleUserAssignment
@@ -461,17 +442,17 @@ def test_scoped_sync_never_becomes_global_or_uses_pk(operation, identifier, orga
 
 
 @pytest.mark.django_db
-def test_legacy_identifier_helper_uses_stored_id_and_type(organization, rando, django_assert_num_queries):
+def test_identifier_resolution_uses_stored_id_without_queries(organization, rando, django_assert_num_queries):
     from ansible_base.rbac.models import DABContentType, RoleDefinition
 
     rd = RoleDefinition.objects.create(name='Strict Identifier', content_type=DABContentType.objects.get_for_model(organization), managed=True)
     assignment = rd.give_permission(rando, organization)
     expected = str(assignment.object_ansible_id)
     with django_assert_num_queries(0):
-        assert get_ansible_id_or_pk(assignment) == expected
+        assert resolve_object_identifier(assignment.content_type, assignment.object_id, assignment.object_ansible_id) == expected
         assignment.object_ansible_id = None
-        with pytest.raises(RuntimeError, match='required object_ansible_id'):
-            get_ansible_id_or_pk(assignment)
+        with pytest.raises(ValueError, match='required object_ansible_id'):
+            resolve_object_identifier(assignment.content_type, assignment.object_id, assignment.object_ansible_id)
 
 
 @pytest.mark.django_db

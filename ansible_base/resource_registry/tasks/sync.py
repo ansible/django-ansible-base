@@ -20,12 +20,10 @@ from requests import HTTPError
 
 from ansible_base.lib.utils.apps import is_rbac_installed
 from ansible_base.rbac.remote import resolve_object_identifier
-from ansible_base.rbac.role_sync_utils import (  # noqa: F401 — re-exported for backward compatibility
+from ansible_base.rbac.role_sync_utils import (
     AssignmentTuple,
     create_local_assignment,
     delete_local_assignment,
-    get_ansible_id_or_pk,
-    get_content_object,
     get_local_assignments,
 )
 from ansible_base.resource_registry.constants import SHARED_USER_RESOURCE_TYPE
