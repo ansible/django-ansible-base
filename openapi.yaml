@@ -7913,8 +7913,8 @@ components:
           type: string
           format: uuid
           nullable: true
-          description: Required for registered or remote targets; takes precedence
-            over resource_pk.
+          description: Optional resource UUID; assignments matching either this UUID
+            or resource_pk are deleted.
       required:
       - resource_pk
       - resource_type

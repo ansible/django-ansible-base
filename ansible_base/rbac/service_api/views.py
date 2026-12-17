@@ -26,7 +26,7 @@ from ..models import (
 )
 from ..pipeline import bulk_give_permissions, remove_assignments
 from ..policies import check_can_remove_assignment, check_content_obj_permission
-from ..remote import RemoteObject, object_id_fallback_allowed_for_content_type
+from ..remote import RemoteObject
 from . import serializers as service_serializers
 
 
@@ -496,21 +496,18 @@ class ServiceObjectDeleteViewSet(viewsets.ViewSet):
         except DABContentType.DoesNotExist:
             return Response({'error': f'Content type not found: {serializer_data["resource_type"]}'}, status=status.HTTP_400_BAD_REQUEST)
 
+        target = Q(object_id=serializer_data['resource_pk'])
         ansible_id = serializer_data.get('object_ansible_id')
         if ansible_id is not None:
-            target = {'object_ansible_id': ansible_id}
-        else:
-            if not object_id_fallback_allowed_for_content_type(content_type):
-                return Response({'error': 'This resource type requires object_ansible_id'}, status=status.HTTP_400_BAD_REQUEST)
-            target = {'object_id': serializer_data['resource_pk']}
+            target |= Q(object_ansible_id=ansible_id)
 
         # Perform bulk deletion in a transaction
         with transaction.atomic():
             # Delete user role assignments
-            user_deleted_count = RoleUserAssignment.objects.filter(content_type=content_type, **target).delete()[0]
+            user_deleted_count = RoleUserAssignment.objects.filter(target, content_type=content_type).delete()[0]
 
             # Delete team role assignments
-            team_deleted_count = RoleTeamAssignment.objects.filter(content_type=content_type, **target).delete()[0]
+            team_deleted_count = RoleTeamAssignment.objects.filter(target, content_type=content_type).delete()[0]
 
         total_deleted = user_deleted_count + team_deleted_count
 

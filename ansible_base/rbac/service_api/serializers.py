@@ -316,5 +316,5 @@ class ServiceObjectDeleteRequestSerializer(serializers.Serializer):
     resource_type = serializers.CharField(help_text='Object model as app_label.model.')
     resource_pk = serializers.CharField(help_text='Primary key of the specified model.')
     object_ansible_id = serializers.UUIDField(
-        required=False, allow_null=True, help_text='Required for registered or remote targets; takes precedence over resource_pk.'
+        required=False, allow_null=True, help_text='Optional resource UUID; assignments matching either this UUID or resource_pk are deleted.'
     )
