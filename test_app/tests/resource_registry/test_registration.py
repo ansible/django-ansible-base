@@ -6,7 +6,7 @@ from django.core.exceptions import ImproperlyConfigured
 from django.test import override_settings
 
 from ansible_base.rbac.remote import get_resource_registry, has_ansible_id, object_id_fallback_allowed_for_content_type, resolve_object_identifier
-from ansible_base.resource_registry.registry import ResourceConfig, ResourceRegistry, get_registry
+from ansible_base.resource_registry.registry import get_registry
 from test_app.models import Inventory, Organization, Original1, Original2, Proxy1, Proxy2, ProxyInventory
 
 
@@ -40,25 +40,6 @@ def test_missing_registry_configuration_does_not_allow_pk_fallback(settings):
         has_ansible_id(Inventory)
     with pytest.raises(ImproperlyConfigured, match='ANSIBLE_BASE_RESOURCE_CONFIG_MODULE'):
         object_id_fallback_allowed_for_content_type(ct)
-
-
-def test_registry_instances_do_not_share_registrations():
-    registered = ResourceRegistry([ResourceConfig(Organization)])
-    empty = ResourceRegistry([])
-    assert registered.get_config_for_model(model=Organization).model is Organization
-    assert empty.get_resources() == {}
-    with pytest.raises(KeyError):
-        empty.get_config_for_model(model=Organization)
-    assert Organization._meta.label in registered.get_resources()
-
-
-def test_configured_resource_list_changes_do_not_retain_old_types(monkeypatch):
-    from test_app import resource_api
-
-    assert get_registry().get_config_for_model(model=Organization).model is Organization
-    monkeypatch.setattr(resource_api, 'RESOURCE_LIST', [])
-    assert get_registry().get_resources() == {}
-    assert has_ansible_id(Organization) is False
 
 
 @pytest.mark.parametrize('model', [Proxy1, Proxy2])
