@@ -208,14 +208,14 @@ class BaseAssignmentViewSet(AnsibleBaseDjangoAppApiView, ModelViewSet):
         actor = instance.actor
         content_object = instance.content_object
 
-        if instance.content_type_id:
-            with transaction.atomic():
-                instance.role_definition.remove_permission(instance.actor, instance.content_object)
-        else:
-            with transaction.atomic():
-                instance.role_definition.remove_global_permission(instance.actor)
-
-        self.remote_sync_unassignment(role_definition, actor, content_object)
+        # Keep the assignment available for retry if sync rejects its identifier
+        # or fails before the revocation can be published.
+        with transaction.atomic():
+            if instance.content_type_id:
+                role_definition.remove_permission(actor, content_object)
+            else:
+                role_definition.remove_global_permission(actor)
+            self.remote_sync_unassignment(role_definition, actor, content_object)
 
 
 class RoleTeamAssignmentViewSet(BaseAssignmentViewSet):

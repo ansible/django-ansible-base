@@ -7,9 +7,10 @@ import pytest
 from django.test import override_settings
 
 from ansible_base.lib.utils.response import get_relative_url
-from ansible_base.rbac.models import RoleTeamAssignment, RoleUserAssignment
+from ansible_base.rbac.models import ObjectRole, RoleEvaluation, RoleTeamAssignment, RoleUserAssignment
 from ansible_base.rbac.remote import RemoteObject
 from ansible_base.resource_registry.rest_client import ResourceAPIClient
+from test_app.tests.resource_registry.conftest import enable_reverse_sync  # noqa: F401
 
 
 @pytest.mark.django_db
@@ -113,3 +114,27 @@ def test_role_relations_use_configured_registry(settings, org_member_rd):
     with override_settings(INSTALLED_APPS=installed), patch('ansible_base.rbac.models.role.has_ansible_id', return_value=False) as predicate:
         assert 'resource' in org_member_rd.ignore_relations
         predicate.assert_called_with(type(org_member_rd))
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('team_actor', [False, True])
+def test_missing_remote_uuid_does_not_delete(admin_api_client, rando, team, foo_rd, foo_type, enable_reverse_sync, team_actor):  # noqa: F811
+    actor = team if team_actor else rando
+    assignment = foo_rd.give_permission(actor, RemoteObject(foo_type, 42))
+    model = type(assignment)
+    role_id = assignment.object_role_id
+    evaluations = set(RoleEvaluation.objects.filter(role_id=role_id).values_list('codename', 'content_type_id', 'object_id'))
+    client = ResourceAPIClient('https://unused.example', '/service-index/')
+    route = 'roleteamassignment-detail' if team_actor else 'roleuserassignment-detail'
+    with (
+        enable_reverse_sync(),
+        override_settings(RESOURCE_SERVER={'URL': 'http://gateway.example.com', 'SECRET_KEY': 'test-secret'}),
+        patch('ansible_base.resource_registry.utils.sync_to_resource_server.get_current_user_resource_client', return_value=client),
+        patch.object(client, '_make_request') as request,
+    ):
+        with pytest.raises(ValueError, match='required object_ansible_id'):
+            admin_api_client.delete(get_relative_url(route, kwargs={'pk': assignment.pk}))
+    request.assert_not_called()
+    assert model.objects.filter(pk=assignment.pk).exists()
+    assert ObjectRole.objects.filter(pk=role_id).exists()
+    assert set(RoleEvaluation.objects.filter(role_id=role_id).values_list('codename', 'content_type_id', 'object_id')) == evaluations

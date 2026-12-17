@@ -564,16 +564,15 @@ def _build_child_ids_cache(roles_for_child_cache, types_prefetch: TypesPrefetch)
     child_query_groups = {}
     child_ids_cache = {}
     for object_role in roles_for_child_cache.values():
+        role_content_type = types_prefetch.get_content_type(object_role.content_type_id)
         for permission in types_prefetch.permissions_for_object_role(object_role):
             if permission.content_type_id == object_role.content_type_id:
                 continue
-            eval_ct_id, child_model, filter_path = object_role.get_child_filters(
-                permission, types_prefetch.get_content_type(object_role.content_type_id), types_prefetch
-            )
+            eval_ct_id, child_model, filter_path = object_role.get_child_filters(permission, role_content_type, types_prefetch)
             if not eval_ct_id or child_model is None or filter_path is None:
                 continue
             cache_key = (child_model, filter_path)
-            child_query_groups.setdefault(cache_key, set()).add(object_role.object_id)
+            child_query_groups.setdefault(cache_key, set()).add(object_role._native_object_id(role_content_type))
 
     for (child_model, filter_path), parent_ids in child_query_groups.items():
         parent_field = filter_path if filter_path.endswith("_id") else f"{filter_path}_id"
