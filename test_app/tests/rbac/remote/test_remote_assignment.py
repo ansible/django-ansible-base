@@ -87,8 +87,8 @@ def test_object_roles_same_type_different_service(rando):
     rds = {}
     foos = {}
     for service_name in ('barland', 'fooland'):
-        # same-named model in both services
-        ct = DABContentType.objects.create(service=service_name, model='foo', app_label='foo')
+        # Same model name in different Django apps and services.
+        ct = DABContentType.objects.create(service=service_name, model='foo', app_label='foo' if service_name == 'fooland' else 'bar')
         cts[service_name] = ct
         permissions = []
         for codename in ('view_foo', 'change_foo', 'foo_foo'):
@@ -121,7 +121,9 @@ def test_org_roles_same_type_different_service(rando, organization):
     rds = {}
     foos = {}
     for service_name in ('barland', 'fooland'):
-        ct = DABContentType.objects.create(service=service_name, model='foo', app_label='foo', parent_content_type=org_ct)
+        ct = DABContentType.objects.create(
+            service=service_name, model='foo', app_label='foo' if service_name == 'fooland' else 'bar', parent_content_type=org_ct
+        )
         cts[service_name] = ct
         permissions = []
         for codename in ('view_foo', 'change_foo', 'foo_foo'):

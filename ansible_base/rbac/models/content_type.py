@@ -291,9 +291,9 @@ class DABContentType(django_models.Model):
 
     class Meta:
         unique_together = [
-            # Explanation: normally these are unique on (app_label, model_name)
-            # DAB RABC imposes, as an additional constraint,
-            # that a single service can only continute a single model to the collective
+            # A Django model belongs to one service, and each service contributes
+            # at most one model with a given name.
+            ("app_label", "model"),
             ("service", "model"),
         ]
         ordering = ['id']
