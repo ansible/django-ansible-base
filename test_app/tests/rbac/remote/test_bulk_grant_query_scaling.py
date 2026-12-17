@@ -8,10 +8,10 @@ from django.db import connection
 from django.test.utils import CaptureQueriesContext
 
 from ansible_base.rbac import caching
-from ansible_base.rbac.models import DABContentType, ObjectRole, RoleEvaluation
+from ansible_base.rbac.models import DABContentType, ObjectRole, RoleDefinition, RoleEvaluation, RoleEvaluationUUID
 from ansible_base.rbac.pipeline import bulk_give_permissions
 from ansible_base.rbac.remote import RemoteObject
-from test_app.models import Organization, Team
+from test_app.models import ManualExtraUUIDModel, Organization, Team, UUIDModel
 
 
 @pytest.mark.django_db
@@ -61,3 +61,24 @@ def test_child_prefetch_is_chunked_and_matches_uncached_evaluations(rando, org_m
     evaluations.delete()
     caching.recompute_role_evaluations(roles, prefetch_evaluations=False)
     assert set(evaluations.values_list('role_id', 'codename', 'content_type_id', 'object_id')) == expected
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('team_actor', [False, True])
+def test_uuid_parent_child_cache_uses_native_ids(organization, rando, team, team_actor):
+    parent = UUIDModel.objects.create(organization=organization)
+    child = ManualExtraUUIDModel.objects.create(uuidmodel_ptr=parent)
+    role = RoleDefinition.objects.create_from_permissions(
+        name='UUID parent child viewer',
+        permissions=['view_manualextrauuidmodel'],
+        content_type=DABContentType.objects.get_for_model(UUIDModel),
+    )
+    actor = team if team_actor else rando
+    kwargs = {'team_permissions' if team_actor else 'user_permissions': [(role, actor, parent)]}
+    [assignment] = bulk_give_permissions(**kwargs)
+    assert RoleEvaluationUUID.objects.filter(
+        role_id=assignment.object_role_id,
+        content_type_id=DABContentType.objects.get_for_model(ManualExtraUUIDModel).pk,
+        codename='view_manualextrauuidmodel',
+        object_id=child.pk,
+    ).exists()
