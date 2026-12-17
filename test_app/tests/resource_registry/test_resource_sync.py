@@ -1751,3 +1751,30 @@ def test_remote_registered_types_never_fall_back_to_valid_pk(model_name, assignm
     assert result.is_complete
     assert result.protected_pairs == frozenset([(actor_id, rd.name, assignment_type)])
     assert result.assignments == {AssignmentTuple(actor_id, good_id, rd.name, assignment_type)}
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('pk_field_type,object_id', [('integer', '42'), ('uuid', '00000000-0000-0000-0000-000000000042')])
+@pytest.mark.parametrize('assignment_type', ['user', 'team'])
+def test_remote_type_missing_uuid_protects_local_assignments(pk_field_type, object_id, assignment_type):
+    from ansible_base.rbac.models import DABContentType
+
+    ct = DABContentType.objects.create(service='remote', app_label='remote', model='target', pk_field_type=pk_field_type)
+    rd = RoleDefinition.objects.create(name='Remote UUID Required', content_type=ct, managed=True)
+    actor_id, object_uuid = str(uuid4()), str(uuid4())
+    api_client = mock.Mock(spec=['list_user_assignments', 'list_team_assignments'])
+    api_client.list_user_assignments.return_value = _mock_response()
+    api_client.list_team_assignments.return_value = _mock_response()
+    getattr(api_client, f'list_{assignment_type}_assignments').return_value = _mock_response(
+        body={
+            'results': [
+                {f'{assignment_type}_ansible_id': actor_id, 'role_definition': rd.name, 'object_id': object_id},
+                {f'{assignment_type}_ansible_id': actor_id, 'role_definition': rd.name, 'object_id': object_id, 'object_ansible_id': object_uuid},
+            ],
+            'next': None,
+        }
+    )
+    result = RemoteAssignmentFetcher(api_client).fetch()
+    assert result.is_complete
+    assert result.assignments == {AssignmentTuple(actor_id, object_uuid, rd.name, assignment_type)}
+    assert result.protected_pairs == frozenset([(actor_id, rd.name, assignment_type)])

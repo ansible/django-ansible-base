@@ -163,3 +163,16 @@ def test_fill_object_ansible_ids_preserves_assignment_identity(global_assignment
     assert filled == original
     assert hash(filled) == hash(original)
     assert original.object_ansible_id is supplied
+
+
+@pytest.mark.django_db
+def test_pk_fallback_requires_known_local_unregistered_type(foo_type, organization, inventory):
+    from ansible_base.rbac.remote import object_id_fallback_allowed_for_content_type
+
+    assert not object_id_fallback_allowed_for_content_type(foo_type)
+    assert not object_id_fallback_allowed_for_content_type(DABContentType.objects.get_for_model(organization))
+    assert object_id_fallback_allowed_for_content_type(DABContentType.objects.get_for_model(inventory))
+    assert not object_id_fallback_allowed_for_content_type(None)
+    missing = mock.Mock(is_remote=False)
+    missing.model_class.side_effect = LookupError('missing model')
+    assert not object_id_fallback_allowed_for_content_type(missing)

@@ -46,11 +46,13 @@ def object_ansible_id_expected_for_content_type(content_type) -> bool:
     object_ansible_id is then interpretable from the type alone:
 
         expected=True  + NULL -> not resolved yet (a local synchronized resource; backfill fills it)
-        expected=False + NULL -> the type has no ansible_id (not a synchronized resource type)
+        expected=False + NULL -> no local Resource resolution is expected
 
     Remote types (no local model, foreign service) are not synchronized into this service, so they
     are never expected to resolve locally. Local models are expected only when registered as a
     resource -- registration is what gives them a Resource and thus an ansible_id.
+    False does not authorize primary-key fallback: remote types may have UUIDs
+    that only their owning service can supply.
     """
     if content_type is None or content_type.is_remote:
         return False
@@ -68,18 +70,35 @@ def object_ansible_id_expected_for_content_type(content_type) -> bool:
     return True
 
 
+def object_id_fallback_allowed_for_content_type(content_type) -> bool:
+    """Only known local, unregistered types can use PKs for synchronization.
+
+    Remote registration is unknown here, so absence from the local registry
+    cannot authorize using a remote primary key as an identifier.
+    """
+    if content_type is None or content_type.is_remote:
+        return False
+    # Do not classify a missing local model as an unregistered type.
+    try:
+        if content_type.model_class() is None:
+            return False
+    except LookupError:
+        return False
+    return not object_ansible_id_expected_for_content_type(content_type)
+
+
 def resolve_object_identifier(content_type, object_id, object_ansible_id=None) -> str | None:
     """Choose a synchronization identifier without guessing from available data.
 
-    Registered local types require a resource UUID. Only types which do not
-    expect one may use their primary key, validated against that type's field.
+    Registered local types and remote types require a resource UUID. Only
+    known local, unregistered types may use a validated primary key.
     Remote UUIDs supplied by the owning service are preserved.
     """
     if content_type is None:
         return None
     if object_ansible_id not in (None, ''):
         return str(object_ansible_id)
-    if object_ansible_id_expected_for_content_type(content_type):
+    if not object_id_fallback_allowed_for_content_type(content_type):
         raise ValueError(f"{content_type.model} {object_id} is missing its required object_ansible_id")
     if object_id in (None, ''):
         raise ValueError(f"{content_type.model} requires an object identifier")
@@ -193,9 +212,9 @@ class GenericObject:
         """Whether an assignment on this object's type is expected to carry an object_ansible_id.
 
         This lives on GenericObject (not RemoteObject) because it applies equally to a local object
-        reference and a remote one -- both resolve to the same type-level answer. It is derived once
-        from the type and cached, so a NULL object_ansible_id can be interpreted (not-resolved-yet vs
-        has-none) without ever probing whether a given object has a Resource row.
+        reference and a remote one. It caches the local Resource resolution expectation without
+        querying individual resources. A False result does not authorize primary-key fallback;
+        that is a separate policy, especially for remote types.
         """
         content_type = getattr(self, 'content_type', None)
         if content_type is None:
