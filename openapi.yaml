@@ -4197,18 +4197,6 @@ paths:
         }
       tags:
       - service-index
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ServiceObjectDeleteRequest'
-          application/x-www-form-urlencoded:
-            schema:
-              $ref: '#/components/schemas/ServiceObjectDeleteRequest'
-          multipart/form-data:
-            schema:
-              $ref: '#/components/schemas/ServiceObjectDeleteRequest'
-        required: true
       security:
       - BearerAuthentication: []
       - OAuth2_Authentication: []
@@ -7899,25 +7887,6 @@ components:
       required:
       - service_id
       - service_type
-    ServiceObjectDeleteRequest:
-      type: object
-      description: Identify the target model and object for assignment cleanup.
-      properties:
-        resource_type:
-          type: string
-          description: Object model as app_label.model.
-        resource_pk:
-          type: string
-          description: Primary key of the specified model.
-        object_ansible_id:
-          type: string
-          format: uuid
-          nullable: true
-          description: Optional resource UUID; assignments matching either this UUID
-            or resource_pk are deleted.
-      required:
-      - resource_pk
-      - resource_type
     ServiceRoleTeamAssignment:
       type: object
       properties:

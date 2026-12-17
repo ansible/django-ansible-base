@@ -368,18 +368,6 @@ class ResourceAPIClient(BaseServiceClient):
             'resource_pk': str(content_object.pk),  # Convert pk to string for JSON serialization
         }
 
-        ansible_id = getattr(content_object, '_rbac_object_ansible_id', None)
-        if ansible_id is None:
-            if isinstance(content_object, RemoteObject):
-                ansible_id = content_object.ansible_id
-            elif has_ansible_id(type(content_object)):
-                try:
-                    ansible_id = Resource.get_resource_for_object(content_object).ansible_id
-                except Resource.DoesNotExist:
-                    pass  # PK-only deletion notifications remain valid.
-        if ansible_id is not None:
-            data['object_ansible_id'] = str(ansible_id)
-
         # Make single API call to the new object-delete endpoint
         response = self._make_request("post", "object-delete/", data=data)
 
