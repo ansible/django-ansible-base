@@ -33,8 +33,6 @@ def remove_resource(sender, instance, **kwargs):
         return
     try:
         resource = Resource.get_resource_for_object(instance)
-        # RBAC's post-delete cleanup can run after this receiver removed the Resource.
-        instance._rbac_object_ansible_id = resource.ansible_id
         resource.delete()
     except Resource.DoesNotExist:
         return

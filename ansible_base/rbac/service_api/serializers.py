@@ -306,13 +306,3 @@ class BulkRoleUnassignmentResponseSerializer(serializers.Serializer):
 
     deleted = serializers.IntegerField()
     missing = serializers.IntegerField()
-
-
-class ServiceObjectDeleteRequestSerializer(serializers.Serializer):
-    """Identify the target model and object for assignment cleanup."""
-
-    resource_type = serializers.CharField(help_text='Object model as app_label.model.')
-    resource_pk = serializers.CharField(help_text='Primary key of the specified model.')
-    object_ansible_id = serializers.UUIDField(
-        required=False, allow_null=True, help_text='Optional resource UUID; assignments matching either this UUID or resource_pk are deleted.'
-    )

@@ -466,10 +466,7 @@ class ServiceObjectDeleteViewSet(viewsets.ViewSet):
 
     permission_classes = try_add_oauth2_scope_permission([HasResourceRegistryPermissions])
 
-    @extend_schema_if_available(
-        request=service_serializers.ServiceObjectDeleteRequestSerializer,
-        extensions={'x-ai-description': 'Remove all role assignments for a resource indexed from connected AAP services'},
-    )
+    @extend_schema_if_available(extensions={'x-ai-description': 'Remove all role assignments for a resource indexed from connected AAP services'})
     def create(self, request):
         """
         Delete all role assignments (user and team) for a specific resource.
@@ -480,9 +477,14 @@ class ServiceObjectDeleteViewSet(viewsets.ViewSet):
             "resource_pk": "4"
         }
         """
-        serializer = service_serializers.ServiceObjectDeleteRequestSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        serializer_data = serializer.validated_data
+        # Validate request data
+        serializer_data = {
+            'resource_type': request.data.get('resource_type'),
+            'resource_pk': request.data.get('resource_pk'),
+        }
+
+        if not serializer_data['resource_type'] or not serializer_data['resource_pk']:
+            return Response({'error': 'Both resource_type and resource_pk are required'}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
             # Parse resource_type (e.g., "main.inventory" -> app_label="main", model="inventory")
@@ -496,18 +498,13 @@ class ServiceObjectDeleteViewSet(viewsets.ViewSet):
         except DABContentType.DoesNotExist:
             return Response({'error': f'Content type not found: {serializer_data["resource_type"]}'}, status=status.HTTP_400_BAD_REQUEST)
 
-        target = Q(object_id=serializer_data['resource_pk'])
-        ansible_id = serializer_data.get('object_ansible_id')
-        if ansible_id is not None:
-            target |= Q(object_ansible_id=ansible_id)
-
         # Perform bulk deletion in a transaction
         with transaction.atomic():
             # Delete user role assignments
-            user_deleted_count = RoleUserAssignment.objects.filter(target, content_type=content_type).delete()[0]
+            user_deleted_count = RoleUserAssignment.objects.filter(content_type=content_type, object_id=serializer_data['resource_pk']).delete()[0]
 
             # Delete team role assignments
-            team_deleted_count = RoleTeamAssignment.objects.filter(target, content_type=content_type).delete()[0]
+            team_deleted_count = RoleTeamAssignment.objects.filter(content_type=content_type, object_id=serializer_data['resource_pk']).delete()[0]
 
         total_deleted = user_deleted_count + team_deleted_count
 

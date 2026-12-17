@@ -179,11 +179,7 @@ def test_organization_resource_cleanup(admin_api_client, organization, rando, or
 
     ct = permission_registry.content_type_model.objects.get_for_model(organization)
     url = get_relative_url('serviceobjectdelete-list')
-    data = {
-        'resource_type': f'{ct.app_label}.{ct.model}',
-        'resource_pk': str(organization.pk),
-        'object_ansible_id': str(organization.resource.ansible_id),
-    }
+    data = {'resource_type': f'{ct.app_label}.{ct.model}', 'resource_pk': str(organization.pk)}
 
     response = admin_api_client.post(url, data, format='json')
     assert response.status_code == 200
