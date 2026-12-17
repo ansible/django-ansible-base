@@ -206,12 +206,13 @@ class ResourceAPIClient(BaseServiceClient):
         ct_cls = apps.get_model('dab_rbac', 'DABContentType')
         content_type = ct_cls.objects.get_for_model(content_object)
         ansible_id = None
-        if has_ansible_id(content_type):
+        if isinstance(content_object, RemoteObject):
+            if content_object.ansible_id is not UNRESOLVED:
+                ansible_id = content_object.ansible_id
+        elif has_ansible_id(type(content_object)):
             from ansible_base.resource_registry.models import Resource
 
             ansible_id = Resource.get_resource_for_object(content_object).ansible_id
-        elif isinstance(content_object, RemoteObject) and content_object.ansible_id is not UNRESOLVED:
-            ansible_id = content_object.ansible_id
         identifier = resolve_object_identifier(content_type, content_object.pk, ansible_id)
         return {'object_ansible_id' if ansible_id not in (None, '') else 'object_id': identifier}
 

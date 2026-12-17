@@ -508,7 +508,10 @@ def test_sync_unassignment_preserves_supplied_remote_uuid(resource_client, user,
     foo_rd = RoleDefinition.objects.create(name='Remote UUID removal', content_type=foo_type, managed=True)
     ansible_id = str(uuid.uuid4())
     obj = RemoteObject(foo_type, 42, ansible_id=ansible_id)
-    with patch.object(resource_client, '_make_request') as request:
+    with (
+        patch.object(resource_client, '_make_request') as request,
+        patch('ansible_base.rbac.remote.has_ansible_id', side_effect=AssertionError('must trust supplied UUID')),
+    ):
         if bulk:
             resource_client.sync_unassignments([(foo_rd, user, obj)])
         else:

@@ -20,7 +20,7 @@ from django.contrib.contenttypes.models import ContentType
 
 from ansible_base.rbac.models import DABContentType, RoleTeamAssignment, RoleUserAssignment
 from ansible_base.rbac.pipeline import ResolvedAssignment, _resolve_object_ansible_ids, bulk_give_permissions, give_assignments
-from ansible_base.rbac.remote import UNRESOLVED, GenericObject, RemoteObject, has_ansible_id
+from ansible_base.rbac.remote import UNRESOLVED, RemoteObject, has_ansible_id
 from ansible_base.resource_registry.models import Resource
 
 
@@ -38,10 +38,11 @@ def test_bulk_give_stores_remote_object_ansible_id(foo_type, foo_rd, rando, team
     user_remote = RemoteObject(content_type=foo_type, object_id=42, parent_reference=organization.pk, ansible_id=user_object_aid)
     team_remote = RemoteObject(content_type=foo_type, object_id=99, parent_reference=organization.pk, ansible_id=team_object_aid)
 
-    created = bulk_give_permissions(
-        user_permissions=[(foo_rd, rando, user_remote)],
-        team_permissions=[(foo_rd, team, team_remote)],
-    )
+    with mock.patch('ansible_base.rbac.pipeline.has_ansible_id', side_effect=AssertionError('must trust supplied UUID')):
+        created = bulk_give_permissions(
+            user_permissions=[(foo_rd, rando, user_remote)],
+            team_permissions=[(foo_rd, team, team_remote)],
+        )
     assert len(created) == 2
 
     # Read the end state back from the database, not the returned instances.
@@ -85,24 +86,13 @@ def test_remote_object_without_ansible_id_is_null(foo_type, foo_rd, rando):
 
 
 @pytest.mark.django_db
-def test_has_ansible_id_is_a_type_level_fact(foo_type, organization, inventory):
-    """Whether object_ansible_id is expected is decided by the type, never by probing an object.
-
-    Organization is a registered (synchronized) resource -> expected. Inventory is a local model
-    that is not registered as a resource -> not expected. A remote type has no local model -> not
-    expected locally. This does not permit remote primary-key fallback.
-    """
-    org_ct = DABContentType.objects.get_for_model(organization)
-    inv_ct = DABContentType.objects.get_for_model(inventory)
-
-    assert has_ansible_id(org_ct) is True
-    assert has_ansible_id(inv_ct) is False
-    assert has_ansible_id(foo_type) is False  # remote
-
-    # The same answer is reachable from the object reference (GenericObject), cached per instance.
-    assert GenericObject(org_ct.id, organization.pk).has_ansible_id is True
-    assert GenericObject(inv_ct.id, inventory.pk).has_ansible_id is False
-    assert RemoteObject(content_type=foo_type, object_id=5).has_ansible_id is False
+def test_has_ansible_id_is_a_type_level_fact(organization, inventory, django_assert_num_queries):
+    """Model registration is authoritative even when its Resource row is missing."""
+    model = type(organization)
+    Resource.get_resource_for_object(organization).delete()
+    with django_assert_num_queries(0):
+        assert has_ansible_id(model) is True
+        assert has_ansible_id(type(inventory)) is False
 
 
 @pytest.mark.django_db
@@ -111,7 +101,7 @@ def test_unresolved_default_and_explicit_none_both_store_null_for_remote(foo_typ
 
     The distinction between them is intent (not-supplied vs known-absent), not stored value: a
     remote type is never expected to resolve locally, so either way the field is NULL and the type
-    says so. The stored NULL stays interpretable via the object's has_ansible_id.
+    says so. Synchronization separately rejects a missing remote UUID.
     """
     unresolved = foo_rd.give_permission(rando, RemoteObject(content_type=foo_type, object_id=21))  # UNRESOLVED default
     explicit_none = foo_rd.give_permission(rando, RemoteObject(content_type=foo_type, object_id=22, ansible_id=None))
@@ -119,8 +109,6 @@ def test_unresolved_default_and_explicit_none_both_store_null_for_remote(foo_typ
     for assignment in (unresolved, explicit_none):
         assignment.refresh_from_db()
         assert assignment.object_ansible_id is None
-        # Remote types cannot resolve their UUIDs from the local registry.
-        assert assignment.content_object.has_ansible_id is False
 
 
 @pytest.mark.django_db
@@ -152,7 +140,7 @@ def test_local_object_ansible_id_still_from_registry(org_inv_rd, rando, organiza
     ],
 )
 def test_resolve_object_ansible_ids_preserves_assignment_identity(global_assignment, supplied, batch_id, expected):
-    ct = None if global_assignment else mock.Mock(pk=3, app_label='test_app', model='organization')
+    ct = None if global_assignment else mock.Mock(pk=3, app_label='test_app', model='organization', is_remote=False)
     original = ResolvedAssignment(mock.Mock(pk=1), mock.Mock(pk=2), ct, None if global_assignment else '42', '', supplied)
     batch = {('test_app', 'organization', '42'): batch_id} if batch_id is not None else {}
 
@@ -180,16 +168,6 @@ def test_pk_fallback_requires_known_local_unregistered_type(foo_type, organizati
     missing = mock.Mock(is_remote=False)
     missing.model_class.side_effect = LookupError('missing model')
     assert not object_id_fallback_allowed_for_content_type(missing)
-
-
-@pytest.mark.django_db
-def test_has_ansible_id_compatibility_aliases(organization):
-    from ansible_base.rbac.remote import object_ansible_id_expected_for_content_type
-
-    ct = DABContentType.objects.get_for_model(organization)
-    obj = GenericObject(ct.pk, organization.pk)
-    assert object_ansible_id_expected_for_content_type(ct) == has_ansible_id(ct)
-    assert obj.object_ansible_id_expected == obj.has_ansible_id
 
 
 @pytest.mark.django_db
@@ -228,3 +206,12 @@ def test_give_assignments_preserves_iterator_inputs(foo_type, foo_rd, rando, tea
     assert len(created) == 2
     assert str(RoleUserAssignment.objects.get(user=rando, role_definition=foo_rd, object_id='42').object_ansible_id) == user_uuid
     assert str(RoleTeamAssignment.objects.get(team=team, role_definition=foo_rd, object_id='43').object_ansible_id) == team_uuid
+
+
+def test_supplied_uuid_skips_type_classification():
+    ct = mock.Mock()
+    assignment = ResolvedAssignment(mock.Mock(pk=1), mock.Mock(pk=2), ct, '42', '', 'source-uuid')
+    with mock.patch.object(type(ct), 'is_remote', new_callable=mock.PropertyMock, create=True) as is_remote:
+        is_remote.side_effect = AssertionError('supplied UUID must not require type classification')
+        [resolved] = _resolve_object_ansible_ids([assignment])
+    assert resolved.object_ansible_id == 'source-uuid'

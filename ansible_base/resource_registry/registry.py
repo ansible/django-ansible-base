@@ -1,6 +1,7 @@
 from collections import namedtuple
 from typing import List, Optional
 
+from django.apps import apps
 from django.contrib.auth import authenticate
 from django.utils.translation import gettext_lazy as _
 
@@ -97,20 +98,21 @@ class ResourceConfig:
 
 
 class ResourceRegistry:
-    registry = {}
-
     def __init__(self, resource_list: List[ResourceConfig], service_api_config: ServiceAPIConfig = None):
         self.api_config = service_api_config
-        for r in resource_list:
-            self.registry[r.model_label] = r
+        self.registry = {r.model_label: r for r in resource_list}
 
     def get_resources(self):
         return self.registry
 
     def get_config_for_model(self, model=None, model_label=None) -> ResourceConfig:
         if model:
-            return self.registry[model._meta.label]
+            return self.registry[get_concrete_model(model)._meta.label]
         if model_label:
+            try:
+                model_label = get_concrete_model(apps.get_model(model_label))._meta.label
+            except LookupError:
+                pass
             return self.registry[model_label]
 
         raise AttributeError(_("Must include either model or model_label arg."))
