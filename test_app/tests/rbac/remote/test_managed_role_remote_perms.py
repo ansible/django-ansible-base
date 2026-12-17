@@ -96,7 +96,7 @@ def test_remote_permission_duplicate_name():
     DABContentType.objects.load_remote_objects(
         [
             {'service': 'foo', 'app_label': 'core', 'model': 'thing', 'api_slug': 'foo.thing', 'parent_content_type': 'shared.organization'},
-            {'service': 'bar', 'app_label': 'core', 'model': 'thing', 'api_slug': 'bar.thing', 'parent_content_type': 'shared.organization'},
+            {'service': 'bar', 'app_label': 'other_core', 'model': 'thing', 'api_slug': 'bar.thing', 'parent_content_type': 'shared.organization'},
         ]
     )
     ct = DABContentType.objects.get(api_slug='foo.thing')

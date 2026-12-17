@@ -3,7 +3,7 @@ from unittest.mock import PropertyMock, patch
 import pytest
 from django.apps import apps
 from django.contrib.contenttypes.models import ContentType
-from django.db import models
+from django.db import IntegrityError, models, transaction
 from django.test import TestCase
 from django.test.utils import isolate_apps
 
@@ -13,6 +13,14 @@ from ansible_base.rbac.migrations._utils import create_types_if_needed
 from ansible_base.rbac.models import DABContentType, DABPermission
 from ansible_base.rbac.remote import RemoteObject
 from test_app.models import Inventory, Organization, Team
+
+
+@pytest.fixture(autouse=True)
+def clear_dab_content_type_cache():
+    # These tests replace content-type rows; do not leak their IDs between tests.
+    DABContentType.objects.clear_cache()
+    yield
+    DABContentType.objects.clear_cache()
 
 
 @pytest.mark.django_db
@@ -364,3 +372,23 @@ def test_reserved_ids_prevents_direct_assignment_collision():
     # Verify no duplicates
     all_ids = list(DABContentType.objects.values_list('id', flat=True))
     assert len(all_ids) == len(set(all_ids)), f"Duplicate IDs detected: {all_ids}"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    'second_service,second_app',
+    [('eda', 'main'), ('controller', 'core')],
+)
+def test_content_type_identity_constraints(second_service, second_app):
+    DABContentType.objects.create(service='controller', app_label='main', model='credential')
+    with pytest.raises(IntegrityError), transaction.atomic():
+        DABContentType.objects.create(service=second_service, app_label=second_app, model='credential')
+
+
+@pytest.mark.django_db
+def test_same_model_name_in_distinct_apps_and_services():
+    controller = DABContentType.objects.create(service='controller', app_label='main', model='credential')
+    eda = DABContentType.objects.create(service='eda', app_label='core', model='credential')
+    assert controller.pk != eda.pk
+    assert DABContentType.objects.get(app_label='main', model='credential') == controller
+    assert DABContentType.objects.get(app_label='core', model='credential') == eda
