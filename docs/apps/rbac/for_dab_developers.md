@@ -114,3 +114,18 @@ Return a queryset from `cls` model that `user` has the `codename` permission to.
 #### `get_permissions(user, obj)`
 
 Returns all permissions that `user` has to `obj`.
+
+## Assignment Reverse Sync
+
+When this service is connected to a resource server, role assignments created or
+deleted through the API are announced back to it (`ansible_base/rbac/sync.py`).
+
+**Non-shared target models are not announced.** Registered models without a
+managed serializer are skipped. For models the registry cannot classify,
+`_skip_reverse_resource_sync` controls skipping. Shared models are always
+announced regardless of the flag. The resource server cannot resolve untracked
+objects, and announcing them fails.
+Remote stand-in classes (objects that live in another service) are never
+skipped; they keep being announced by `object_id`, as they have always been.
+If an announcement fails, it is logged with the assignment details and a full
+traceback before re-raising, so sync failures can be found in service logs.
