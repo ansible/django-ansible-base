@@ -17,7 +17,7 @@ class _Unresolved(enum.Enum):
     has no ansible_id" (its type is not a synchronized resource type). ``UNRESOLVED`` means "nobody
     has said yet," which lets resolution be deferred and then answered from the type: resolve it for
     a synchronized type, or settle on ``None`` for a type that never has one. Keeping the two apart
-    is what stops a stored NULL from being ambiguous (see GenericObject.object_ansible_id_expected).
+    is what stops a stored NULL from being ambiguous (see GenericObject.has_ansible_id).
 
     An ``enum`` member is used so static typing narrows ``x is UNRESOLVED`` / ``x is not UNRESOLVED``.
     """
@@ -38,21 +38,12 @@ UNRESOLVED = _Unresolved.token
 ObjectAnsibleId = Union[str, None, _Unresolved]
 
 
-def object_ansible_id_expected_for_content_type(content_type) -> bool:
-    """Whether an assignment on this content type is expected to carry an object_ansible_id.
+def has_ansible_id(content_type) -> bool:
+    """Whether this type has an ansible_id in the local Resource registry.
 
-    This is a property of the TYPE, derived from the resource registry -- never from any individual
-    object, and never by asking "does this object happen to have a Resource row." A NULL
-    object_ansible_id is then interpretable from the type alone:
-
-        expected=True  + NULL -> not resolved yet (a local synchronized resource; backfill fills it)
-        expected=False + NULL -> no local Resource resolution is expected
-
-    Remote types (no local model, foreign service) are not synchronized into this service, so they
-    are never expected to resolve locally. Local models are expected only when registered as a
-    resource -- registration is what gives them a Resource and thus an ansible_id.
-    False does not authorize primary-key fallback: remote types may have UUIDs
-    that only their owning service can supply.
+    This describes the type, not the presence of an individual Resource row.
+    Remote types cannot resolve locally and return False; this does not
+    authorize primary-key fallback for them.
     """
     if content_type is None or content_type.is_remote:
         return False
@@ -70,6 +61,10 @@ def object_ansible_id_expected_for_content_type(content_type) -> bool:
     return True
 
 
+# Compatibility for callers using the original name introduced with remote IDs.
+object_ansible_id_expected_for_content_type = has_ansible_id
+
+
 def object_id_fallback_allowed_for_content_type(content_type) -> bool:
     """Only known local, unregistered types can use PKs for synchronization.
 
@@ -84,7 +79,7 @@ def object_id_fallback_allowed_for_content_type(content_type) -> bool:
             return False
     except LookupError:
         return False
-    return not object_ansible_id_expected_for_content_type(content_type)
+    return not has_ansible_id(content_type)
 
 
 def resolve_object_identifier(content_type, object_id, object_ansible_id=None) -> str | None:
@@ -208,7 +203,7 @@ class GenericObject:
         return hash((self.content_type_id, self.pk))
 
     @cached_property
-    def object_ansible_id_expected(self) -> bool:
+    def has_ansible_id(self) -> bool:
         """Whether an assignment on this object's type is expected to carry an object_ansible_id.
 
         This lives on GenericObject (not RemoteObject) because it applies equally to a local object
@@ -223,7 +218,12 @@ class GenericObject:
                 content_type = ct_model.objects.get(id=self.content_type_id)
             except ct_model.DoesNotExist:
                 return False
-        return object_ansible_id_expected_for_content_type(content_type)
+        return has_ansible_id(content_type)
+
+    @property
+    def object_ansible_id_expected(self) -> bool:
+        """Compatibility alias for has_ansible_id."""
+        return self.has_ansible_id
 
 
 class RemoteObject(GenericObject):
@@ -239,7 +239,7 @@ class RemoteObject(GenericObject):
         # the object from the owning service, is the only source of truth for it. Three states:
         #   a UUID    -- the known value, stored verbatim on the assignment's object_ansible_id
         #   None      -- a positive assertion that this object has no ansible_id
-        #   UNRESOLVED -- the default: not supplied; the type decides (see object_ansible_id_expected)
+        #   UNRESOLVED -- the default: not supplied; the type decides (see has_ansible_id)
         self.ansible_id = str(ansible_id) if ansible_id not in (None, UNRESOLVED) else ansible_id
         if not hasattr(self, '_meta'):
             # If object is created without a type-specific subclass, do the best we can

@@ -5,7 +5,6 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from typing import Union, cast
 
-from django.apps import apps as django_apps
 from django.conf import settings
 from django.db import connection, models
 from django.db.models import Q
@@ -25,7 +24,7 @@ from ansible_base.rbac.evaluations import bound_singleton_permissions
 from ansible_base.rbac.models.content_type import DABContentType
 from ansible_base.rbac.models.role import AssignmentBase, ObjectRole, RoleDefinition, RoleTeamAssignment, RoleUserAssignment
 from ansible_base.rbac.permission_registry import permission_registry
-from ansible_base.rbac.remote import UNRESOLVED, ObjectAnsibleId, RemoteObject, object_ansible_id_expected_for_content_type
+from ansible_base.rbac.remote import UNRESOLVED, ObjectAnsibleId, RemoteObject, has_ansible_id
 from ansible_base.rbac.resource_queries import resolve_resource_ids
 from ansible_base.rbac.triggers import dab_rbac_assignments_created, dab_rbac_assignments_pre_delete
 from ansible_base.rbac.validators import validate_assignment, validate_assignment_actor, validate_global_assignment, validate_team_assignment_enabled
@@ -184,38 +183,41 @@ def _resolve_assignments(
     return user_resolved, team_resolved, content_objects
 
 
-def _batch_resolve_object_ansible_ids(resolved: Sequence[ResolvedAssignment]) -> dict[tuple[str, str, str], str]:
-    """Resolve local assignment resources in one query for the whole batch.
+def _resolve_object_ansible_ids(assignments: Sequence[ResolvedAssignment]) -> list[ResolvedAssignment]:
+    """Return immutable assignments with every ID resolved to a string or None.
 
-    Only assignments whose object_ansible_id is still UNRESOLVED and whose type is expected to have
-    one (object_ansible_id_expected) are looked up. Global assignments (no content type), remote
-    objects, caller-supplied values, and types that never have an ansible_id are all skipped, so no
-    Resource query is issued for a type that could not answer it.
+    Batch-query only unresolved local resource types. Explicit UUIDs and None
+    are preserved; globals and lookup misses become None. This completes ID
+    resolution, but does not authorize PK fallback when a required UUID is missing.
     """
-    if not resolved or not django_apps.is_installed('ansible_base.resource_registry'):
-        return {}
-
     object_ids_by_type: dict[tuple[str, str], set[str]] = {}
     services_by_type: dict[tuple[str, str], set[str]] = {}
-    expected_by_ct_id: dict[int, bool] = {}  # memoize the type-level check across the batch
-    for assignment in resolved:
+    has_id_by_type: dict[int, bool] = {}
+    for assignment in assignments:
         content_type = assignment.content_type
         if content_type is None or assignment.object_ansible_id is not UNRESOLVED:
             continue
-        expected = expected_by_ct_id.get(content_type.id)
-        if expected is None:
-            expected = object_ansible_id_expected_for_content_type(content_type)
-            expected_by_ct_id[content_type.id] = expected
-        if not expected:
+        has_id = has_id_by_type.get(content_type.id)
+        if has_id is None:
+            has_id = has_ansible_id(content_type)
+            has_id_by_type[content_type.id] = has_id
+        if not has_id:
             continue
         content_type_key = (content_type.app_label, content_type.model)
         object_ids_by_type.setdefault(content_type_key, set()).add(assignment.object_id)
         services_by_type.setdefault(content_type_key, set()).add(content_type.service)
 
-    if not object_ids_by_type:
-        return {}
-
-    return resolve_resource_ids(object_ids_by_type, services_by_type)
+    resource_ids = resolve_resource_ids(object_ids_by_type, services_by_type) if object_ids_by_type else {}
+    resolved = []
+    for assignment in assignments:
+        content_type = assignment.content_type
+        ansible_id = assignment.object_ansible_id
+        if content_type is None:
+            ansible_id = None
+        elif ansible_id is UNRESOLVED:
+            ansible_id = resource_ids.get((content_type.app_label, content_type.model, assignment.object_id))
+        resolved.append(replace(assignment, object_ansible_id=ansible_id))
+    return resolved
 
 
 def _lookup_object_roles(resolved: list[ResolvedAssignment]) -> ObjectRoleLookup:
@@ -332,28 +334,6 @@ def _fire_post_save(created_assignments: list[AssignmentBase]) -> None:
     """
     for assignment in created_assignments:
         post_save.send(sender=type(assignment), instance=assignment, created=True, raw=False, using='default', update_fields=None)
-
-
-def _resolve_object_ansible_id(ra: ResolvedAssignment, object_ansible_ids: dict[tuple[str, str, str], str]) -> str | None:
-    """Pick the object_ansible_id to store for one resolved assignment.
-
-    Precedence:
-      - a global assignment (no content type) has no object_ansible_id -> None
-      - a value the caller already supplied -- a UUID or a positive None (object has no ansible_id) --
-        wins; a remote object is not in the local registry, so this is the only way it gets one
-      - otherwise (UNRESOLVED) fall back to the batch registry lookup, which only holds the types
-        expected to have one; a miss stays None
-    """
-    if ra.content_type is None:
-        return None
-    if ra.object_ansible_id is not UNRESOLVED:
-        return ra.object_ansible_id
-    return object_ansible_ids.get((ra.content_type.app_label, ra.content_type.model, ra.object_id))
-
-
-def _fill_object_ansible_ids(resolved: Sequence[ResolvedAssignment], object_ansible_ids: dict[tuple[str, str, str], str]) -> list[ResolvedAssignment]:
-    """Replace unresolved values with concrete IDs or None before creating rows."""
-    return [replace(ra, object_ansible_id=_resolve_object_ansible_id(ra, object_ansible_ids)) for ra in resolved]
 
 
 def _create_assignments(
@@ -671,12 +651,9 @@ def give_assignments(
         return []
 
     user_resolved = list(user_resolved)
-    team_resolved = list(team_resolved)
-    object_ansible_ids = _batch_resolve_object_ansible_ids(user_resolved + team_resolved)
-    user_resolved = _fill_object_ansible_ids(user_resolved, object_ansible_ids)
-    team_resolved = _fill_object_ansible_ids(team_resolved, object_ansible_ids)
-    lookup = _ensure_object_roles(user_resolved + team_resolved)
-    created_assignments = _create_assignments(user_resolved, team_resolved, lookup)
+    resolved = _resolve_object_ansible_ids([*user_resolved, *team_resolved])
+    lookup = _ensure_object_roles(resolved)
+    created_assignments = _create_assignments(resolved[: len(user_resolved)], resolved[len(user_resolved) :], lookup)
 
     _clear_singleton_caches(created_assignments)
 

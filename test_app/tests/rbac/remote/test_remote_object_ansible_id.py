@@ -19,8 +19,8 @@ import pytest
 from django.contrib.contenttypes.models import ContentType
 
 from ansible_base.rbac.models import DABContentType, RoleTeamAssignment, RoleUserAssignment
-from ansible_base.rbac.pipeline import ResolvedAssignment, _fill_object_ansible_ids, bulk_give_permissions
-from ansible_base.rbac.remote import UNRESOLVED, GenericObject, RemoteObject, object_ansible_id_expected_for_content_type
+from ansible_base.rbac.pipeline import ResolvedAssignment, _resolve_object_ansible_ids, bulk_give_permissions, give_assignments
+from ansible_base.rbac.remote import UNRESOLVED, GenericObject, RemoteObject, has_ansible_id
 from ansible_base.resource_registry.models import Resource
 
 
@@ -85,24 +85,24 @@ def test_remote_object_without_ansible_id_is_null(foo_type, foo_rd, rando):
 
 
 @pytest.mark.django_db
-def test_object_ansible_id_expected_is_a_type_level_fact(foo_type, organization, inventory):
+def test_has_ansible_id_is_a_type_level_fact(foo_type, organization, inventory):
     """Whether object_ansible_id is expected is decided by the type, never by probing an object.
 
     Organization is a registered (synchronized) resource -> expected. Inventory is a local model
     that is not registered as a resource -> not expected. A remote type has no local model -> not
-    expected. This is what lets a NULL be read as "not resolved yet" vs "has none" from the type.
+    expected locally. This does not permit remote primary-key fallback.
     """
     org_ct = DABContentType.objects.get_for_model(organization)
     inv_ct = DABContentType.objects.get_for_model(inventory)
 
-    assert object_ansible_id_expected_for_content_type(org_ct) is True
-    assert object_ansible_id_expected_for_content_type(inv_ct) is False
-    assert object_ansible_id_expected_for_content_type(foo_type) is False  # remote
+    assert has_ansible_id(org_ct) is True
+    assert has_ansible_id(inv_ct) is False
+    assert has_ansible_id(foo_type) is False  # remote
 
     # The same answer is reachable from the object reference (GenericObject), cached per instance.
-    assert GenericObject(org_ct.id, organization.pk).object_ansible_id_expected is True
-    assert GenericObject(inv_ct.id, inventory.pk).object_ansible_id_expected is False
-    assert RemoteObject(content_type=foo_type, object_id=5).object_ansible_id_expected is False
+    assert GenericObject(org_ct.id, organization.pk).has_ansible_id is True
+    assert GenericObject(inv_ct.id, inventory.pk).has_ansible_id is False
+    assert RemoteObject(content_type=foo_type, object_id=5).has_ansible_id is False
 
 
 @pytest.mark.django_db
@@ -111,7 +111,7 @@ def test_unresolved_default_and_explicit_none_both_store_null_for_remote(foo_typ
 
     The distinction between them is intent (not-supplied vs known-absent), not stored value: a
     remote type is never expected to resolve locally, so either way the field is NULL and the type
-    says so. The stored NULL stays interpretable via the object's object_ansible_id_expected.
+    says so. The stored NULL stays interpretable via the object's has_ansible_id.
     """
     unresolved = foo_rd.give_permission(rando, RemoteObject(content_type=foo_type, object_id=21))  # UNRESOLVED default
     explicit_none = foo_rd.give_permission(rando, RemoteObject(content_type=foo_type, object_id=22, ansible_id=None))
@@ -119,8 +119,8 @@ def test_unresolved_default_and_explicit_none_both_store_null_for_remote(foo_typ
     for assignment in (unresolved, explicit_none):
         assignment.refresh_from_db()
         assert assignment.object_ansible_id is None
-        # the NULL is not ambiguous: the type tells us it was never expected to have one
-        assert assignment.content_object.object_ansible_id_expected is False
+        # Remote types cannot resolve their UUIDs from the local registry.
+        assert assignment.content_object.has_ansible_id is False
 
 
 @pytest.mark.django_db
@@ -151,12 +151,16 @@ def test_local_object_ansible_id_still_from_registry(org_inv_rd, rando, organiza
         (False, UNRESOLVED, None, None),
     ],
 )
-def test_fill_object_ansible_ids_preserves_assignment_identity(global_assignment, supplied, batch_id, expected):
+def test_resolve_object_ansible_ids_preserves_assignment_identity(global_assignment, supplied, batch_id, expected):
     ct = None if global_assignment else mock.Mock(pk=3, app_label='test_app', model='organization')
     original = ResolvedAssignment(mock.Mock(pk=1), mock.Mock(pk=2), ct, None if global_assignment else '42', '', supplied)
     batch = {('test_app', 'organization', '42'): batch_id} if batch_id is not None else {}
 
-    [filled] = _fill_object_ansible_ids([original], batch)
+    with (
+        mock.patch('ansible_base.rbac.pipeline.has_ansible_id', return_value=True),
+        mock.patch('ansible_base.rbac.pipeline.resolve_resource_ids', return_value=batch),
+    ):
+        [filled] = _resolve_object_ansible_ids([original])
 
     assert filled.object_ansible_id == expected
     assert filled.object_ansible_id is not UNRESOLVED
@@ -176,3 +180,51 @@ def test_pk_fallback_requires_known_local_unregistered_type(foo_type, organizati
     missing = mock.Mock(is_remote=False)
     missing.model_class.side_effect = LookupError('missing model')
     assert not object_id_fallback_allowed_for_content_type(missing)
+
+
+@pytest.mark.django_db
+def test_has_ansible_id_compatibility_aliases(organization):
+    from ansible_base.rbac.remote import object_ansible_id_expected_for_content_type
+
+    ct = DABContentType.objects.get_for_model(organization)
+    obj = GenericObject(ct.pk, organization.pk)
+    assert object_ansible_id_expected_for_content_type(ct) == has_ansible_id(ct)
+    assert obj.object_ansible_id_expected == obj.has_ansible_id
+
+
+@pytest.mark.django_db
+def test_resolve_object_ansible_ids_batches_all_actors(organization, inventory, rando, team, foo_type, django_assert_num_queries):
+    org_ct = DABContentType.objects.get_for_model(organization)
+    inv_ct = DABContentType.objects.get_for_model(inventory)
+    uuid = str(Resource.get_resource_for_object(organization).ansible_id)
+    rd = mock.Mock(pk=1)
+    assignments = [
+        ResolvedAssignment(rd, rando, org_ct, str(organization.pk), ''),
+        ResolvedAssignment(rd, team, org_ct, str(organization.pk), ''),
+        ResolvedAssignment(rd, rando, inv_ct, str(inventory.pk), ''),
+        ResolvedAssignment(rd, rando, foo_type, '42', '', 'remote-uuid'),
+        ResolvedAssignment(rd, rando, foo_type, '43', ''),
+        ResolvedAssignment(rd, rando, None, None, '', 'ignored'),
+        ResolvedAssignment(rd, rando, org_ct, str(organization.pk), '', None),
+        ResolvedAssignment(rd, rando, org_ct, '-1', ''),
+    ]
+    with django_assert_num_queries(1):
+        resolved = _resolve_object_ansible_ids(assignments)
+    assert [ra.object_ansible_id for ra in resolved] == [uuid, uuid, None, 'remote-uuid', None, None, None, None]
+    assert resolved == assignments
+    assert assignments[0].object_ansible_id is UNRESOLVED
+    # Reusing a resolved batch needs no queries and preserves its values.
+    with django_assert_num_queries(0):
+        assert [ra.object_ansible_id for ra in _resolve_object_ansible_ids(resolved)] == [ra.object_ansible_id for ra in resolved]
+
+
+@pytest.mark.django_db
+def test_give_assignments_preserves_iterator_inputs(foo_type, foo_rd, rando, team):
+    user_uuid, team_uuid = str(uuid4()), str(uuid4())
+    created = give_assignments(
+        user_resolved=iter([ResolvedAssignment(foo_rd, rando, foo_type, '42', '', user_uuid)]),
+        team_resolved=iter([ResolvedAssignment(foo_rd, team, foo_type, '43', '', team_uuid)]),
+    )
+    assert len(created) == 2
+    assert str(RoleUserAssignment.objects.get(user=rando, role_definition=foo_rd, object_id='42').object_ansible_id) == user_uuid
+    assert str(RoleTeamAssignment.objects.get(team=team, role_definition=foo_rd, object_id='43').object_ansible_id) == team_uuid
