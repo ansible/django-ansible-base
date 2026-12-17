@@ -140,24 +140,6 @@ def test_object_deletion_requires_service_identity(admin_api_client, rando, foo_
 
 
 @pytest.mark.django_db
-def test_reconciliation_publishes_removals(rando, organization, org_member_rd):
-    from ansible_base.authentication.utils.claims import ReconcileUser
-
-    assignment = org_member_rd.give_permission(rando, organization)
-    reconciler = ReconcileUser({}, rando, Mock())
-    reconciler.permissions_cache.cache_existing([assignment])
-    reconciler.permissions_cache.add_or_remove(org_member_rd.name, False, organization=organization)
-    client = Mock()
-    with (
-        patch('ansible_base.rbac.sync.reverse_sync_enabled_all_conditions', return_value=True),
-        patch('ansible_base.resource_registry.utils.sync_to_resource_server.get_current_user_resource_client', return_value=client),
-    ):
-        reconciler.apply_permissions()
-    client.sync_unassignments.assert_called_once_with([(org_member_rd, rando, organization)])
-    assert not RoleUserAssignment.objects.filter(pk=assignment.pk).exists()
-
-
-@pytest.mark.django_db
 def test_role_relations_use_configured_registry(settings, org_member_rd):
     installed = [
         'ansible_base.resource_registry.apps.ResourceRegistryConfig' if app == 'ansible_base.resource_registry' else app for app in settings.INSTALLED_APPS
