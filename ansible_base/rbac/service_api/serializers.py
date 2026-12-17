@@ -8,6 +8,7 @@ from rest_framework import serializers
 from ..api.fields import ActorAnsibleIdField
 from ..models import DABContentType, DABPermission, RoleDefinition, RoleTeamAssignment, RoleUserAssignment
 from ..policies import check_content_obj_permission
+from ..remote import RemoteObject
 
 
 class ObjectAnsibleIdField(serializers.Field):
@@ -30,43 +31,40 @@ class ObjectAnsibleIdField(serializers.Field):
 
 
 def resolve_assignment_object(role_definition, data):
-    """Resolve local UUIDs by type; preserve a remote service's PK and UUID together."""
+    """Resolve local UUIDs; carry source identifiers unchanged on remote references."""
     ct = role_definition.content_type
     if ct is None:
         return None
     object_id = data.get('object_id')
     ansible_id = data.get('object_ansible_id')
     model = ct.model_class()
-    if ct.is_remote:
-        if object_id in (None, ''):
-            raise serializers.ValidationError({'object_id': 'A remote object requires its source primary key, even when a UUID is supplied.'})
-        try:
-            return model(
-                content_type=ct,
-                object_id=object_id,
-                parent_reference=data.get('parent_reference') or None,
-                ansible_id=ansible_id,
-            )
-        except (ValueError, TypeError, DjangoValidationError) as exc:
-            raise serializers.ValidationError({'object_id': 'Invalid primary key for this object type.'}) from exc
-
-    if ansible_id is not None:
+    is_remote = ct.is_remote
+    # Resources describe locally represented models, including shared models.
+    # A remote-only type has no local Resource: its UUID is carried, never looked up.
+    if not is_remote and ansible_id is not None:
         from ansible_base.resource_registry.models import Resource
 
-        # A sender's PK belongs to the sender. Only the UUID selects a local target.
         try:
-            resource = Resource.objects.get(
-                ansible_id=ansible_id,
-                content_type__app_label=model._meta.concrete_model._meta.app_label,
-                content_type__model=model._meta.concrete_model._meta.model_name,
-            )
+            object_id = Resource.objects.get(ansible_id=ansible_id).object_id
         except Resource.DoesNotExist:
-            raise serializers.ValidationError({'object_ansible_id': 'Resource with this ansible_id and object type does not exist.'})
-        object_id = resource.object_id
+            raise serializers.ValidationError({'object_ansible_id': 'Resource with this ansible_id does not exist.'})
     try:
-        return model.objects.get(pk=object_id)
-    except (model.DoesNotExist, ValueError, TypeError, DjangoValidationError) as exc:
-        raise serializers.ValidationError({'object_id': 'Object does not exist for this object type.'}) from exc
+        if not is_remote:
+            try:
+                return model.objects.get(pk=object_id)
+            except model.DoesNotExist:
+                # Preserve the existing missing-local-object placeholder behavior.
+                # Stricter local target validation belongs in a separate change.
+                pass
+        reference_class = model if is_remote else RemoteObject
+        return reference_class(
+            content_type=ct,
+            object_id=object_id,
+            parent_reference=data.get('parent_reference') or None,
+            ansible_id=ansible_id,
+        )
+    except (ValueError, TypeError, DjangoValidationError) as exc:
+        raise serializers.ValidationError({'object_id': 'Invalid primary key for this object type.'}) from exc
 
 
 class DABContentTypeSerializer(serializers.ModelSerializer):

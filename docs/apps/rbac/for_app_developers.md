@@ -212,6 +212,12 @@ of assigning to the existing object's fields. A supplied UUID is preserved witho
 the local resource registry. `ansible_id=None` means the reference carries no UUID; it does not
 authorize primary-key fallback for synchronization of a remote object.
 
+Resource rows describe locally represented models, including shared models. A
+remote-only reference can carry a source UUID without having a local Resource row.
+Service-index receivers preserve that UUID alongside the source PK instead of
+attempting to resolve it locally. This does not introduce support for Resource
+rows representing remote-only models.
+
 #### Add the Resource API URLs
 
 ```

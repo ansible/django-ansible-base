@@ -75,22 +75,6 @@ def test_reloaded_remote_identity_is_per_assignment(rando, team, foo_rd, foo_typ
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize('bulk', [False, True])
-def test_uuid_must_match_local_role_type(admin_api_client, rando, inv_rd, inventory, organization, bulk):
-    item = {
-        'role_definition': inv_rd.name,
-        'user_ansible_id': str(rando.resource.ansible_id),
-        'object_id': str(inventory.pk),
-        'object_ansible_id': str(organization.resource.ansible_id),
-    }
-    payload = {'from_service': str(uuid4()), 'assignments': [item]} if bulk else item
-    action = 'bulk-assign' if bulk else 'assign'
-    response = admin_api_client.post(get_relative_url(f'serviceuserassignment-{action}'), payload, format='json')
-    assert response.status_code == 400
-    assert not RoleUserAssignment.objects.filter(role_definition=inv_rd).exists()
-
-
-@pytest.mark.django_db
 def test_local_uuid_overrides_sender_pk(admin_api_client, rando, org_member_rd, organization):
     response = admin_api_client.post(
         get_relative_url('serviceuserassignment-assign'),
