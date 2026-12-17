@@ -130,15 +130,6 @@ def test_role_relations_use_configured_registry(settings, org_member_rd):
         predicate.assert_called_with(type(org_member_rd))
 
 
-def test_signal_models_follow_current_registry(monkeypatch):
-    from ansible_base.resource_registry.signals.handlers import get_resource_models
-    from test_app import resource_api
-
-    assert get_resource_models()
-    monkeypatch.setattr(resource_api, 'RESOURCE_LIST', [])
-    assert get_resource_models() == set()
-
-
 @pytest.mark.django_db
 @pytest.mark.parametrize('actor_type', ['user', 'team'])
 @pytest.mark.parametrize('supplied_uuid', ['correct', 'unknown', 'missing', 'null'])

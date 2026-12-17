@@ -2,6 +2,7 @@ import logging
 import threading
 from collections import defaultdict
 from contextlib import contextmanager
+from functools import lru_cache
 from typing import Generator
 
 from django.contrib.contenttypes.models import ContentType
@@ -14,6 +15,7 @@ from ansible_base.resource_registry.utils.sync_to_resource_server import sync_to
 logger = logging.getLogger('ansible_base.resource_registry.signals.handlers')
 
 
+@lru_cache(maxsize=1)
 def get_resource_models():
     resource_models = set()
     registry = get_registry()
