@@ -5,7 +5,6 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Union, cast
 
-from django.apps import apps as django_apps
 from django.conf import settings
 from django.db import connection, models
 from django.db.models import Q
@@ -13,7 +12,7 @@ from django.db.models.signals import post_save  # TEMPORARY: see _fire_post_save
 
 from ansible_base.lib.mssql.params import in_chunks
 from ansible_base.lib.utils.bulk import bulk_create_ignoring_conflicts
-from ansible_base.lib.utils.models import current_user_or_system_user
+from ansible_base.lib.utils.models import cached_system_user, current_user_or_system_user
 from ansible_base.rbac.caching import (
     bulk_ancestor_roles,
     compute_team_member_roles,
@@ -25,7 +24,7 @@ from ansible_base.rbac.evaluations import bound_singleton_permissions
 from ansible_base.rbac.models.content_type import DABContentType
 from ansible_base.rbac.models.role import AssignmentBase, ObjectRole, RoleDefinition, RoleTeamAssignment, RoleUserAssignment
 from ansible_base.rbac.permission_registry import permission_registry
-from ansible_base.rbac.remote import RemoteObject
+from ansible_base.rbac.remote import RemoteObject, has_ansible_id
 from ansible_base.rbac.resource_queries import resolve_resource_ids
 from ansible_base.rbac.triggers import dab_rbac_assignments_created, dab_rbac_assignments_pre_delete
 from ansible_base.rbac.validators import validate_assignment, validate_assignment_actor, validate_global_assignment, validate_team_assignment_enabled
@@ -48,6 +47,8 @@ class ResolvedAssignment:
     content_type: DABContentType | None
     object_id: str | None
     parent_reference: str
+    # Final UUID, or None if this assignment carries none. Never resolved on write.
+    object_ansible_id: str | None
 
     def _key(self) -> tuple:
         """The DB uniqueness key: (actor, role_definition, content_type, object_id)."""
@@ -67,30 +68,42 @@ PermissionTriple = tuple[RoleDefinition, models.Model, Union[ContentObject, None
 ObjectRoleLookup = dict[tuple[int, str], ObjectRole]
 
 
-def _resolve_content_object(obj: models.Model | RemoteObject | None) -> tuple[DABContentType | None, str | None, str]:
-    """Resolve content_type, object_id, and parent_reference from a content object.
+def _resolve_content_object(
+    obj: models.Model | RemoteObject | None,
+    resource_ids: dict[tuple[str, str, str], str],
+) -> tuple[DABContentType | None, str | None, str, str | None]:
+    """Resolve content_type, object_id, parent_reference, and object_ansible_id from a content object.
 
-    For None (a global/singleton assignment): returns (None, None, '') -- there is no
+    For None (a global/singleton assignment): returns (None, None, '', None) -- there is no
     content object, so there is no ObjectRole and nothing to recompute.
-    For RemoteObject: uses its own attributes directly.
-    For local Django models: resolves parent_reference from the registered parent FK.
+    For RemoteObject: uses its own attributes directly, including the caller-supplied ansible_id
+    (the object lives in another service, so its UUID cannot be resolved locally).
+    For local Django models: reads the UUID from the completed batch lookup and the parent
+    reference from the registered parent FK. No input object is enriched or mutated.
     """
     if obj is None:
-        return None, None, ''
+        return None, None, '', None
     if isinstance(obj, RemoteObject):
-        return cast(DABContentType, obj.content_type), str(obj.object_id), str(obj.parent_reference) if obj.parent_reference else ''
+        return (
+            cast(DABContentType, obj.content_type),
+            str(obj.object_id),
+            str(obj.parent_reference) if obj.parent_reference else '',
+            obj.ansible_id,
+        )
     ct = cast(DABContentType, DABContentType.objects.get_for_model(obj))
     object_id = str(obj._meta.pk.get_db_prep_value(obj.pk, connection))
+    ansible_id = resource_ids.get((ct.app_label, ct.model, object_id))
     parent_field_name = permission_registry.get_parent_fd_name(type(obj))
     if parent_field_name:
         parent_id = getattr(obj, f'{parent_field_name}_id', None)
         if parent_id is not None:
-            return ct, object_id, str(parent_id)
-    return ct, object_id, ''
+            return ct, object_id, str(parent_id), ansible_id
+    return ct, object_id, '', ansible_id
 
 
 def _resolve_triples(
     triples: Iterable[PermissionTriple],
+    resource_ids: dict[tuple[str, str, str], str] | None = None,
 ) -> tuple[list[ResolvedAssignment], dict[tuple[int, str], ContentObject]]:
     """Convert permission triples to ResolvedAssignments (no validation, no DB queries beyond content type lookup).
 
@@ -105,8 +118,8 @@ def _resolve_triples(
     content_objects: dict[tuple[int, str], ContentObject] = {}
 
     for rd, actor, obj in triples:
-        ct, object_id, parent_ref = _resolve_content_object(obj)
-        resolved.append(ResolvedAssignment(rd, actor, ct, object_id, parent_ref))
+        ct, object_id, parent_ref, object_ansible_id = _resolve_content_object(obj, resource_ids or {})
+        resolved.append(ResolvedAssignment(rd, actor, ct, object_id, parent_ref, object_ansible_id))
         if ct is not None and object_id is not None:
             content_objects[(ct.id, object_id)] = obj
 
@@ -130,67 +143,51 @@ def _resolve_assignments(
     Returns:
         (user_resolved, team_resolved, content_objects_dict)
     """
+    user_permissions, team_permissions = list(user_permissions), list(team_permissions)
     validated_pairs: set[tuple[int, int]] = set()
-    content_objects: dict[tuple[int, str], ContentObject] = {}
-
-    user_resolved: list[ResolvedAssignment] = []
-    for rd, actor, obj in user_permissions:
-        obj_ct, object_id, parent_ref = _resolve_content_object(obj)
-        if obj is None:
-            validate_global_assignment(rd, actor)
-        else:
-            validate_assignment_actor(actor)
-            assert obj_ct is not None and object_id is not None
-            key = (rd.pk, obj_ct.id)
-            if key not in validated_pairs:
-                validate_assignment(rd, obj)
-                validated_pairs.add(key)
-            content_objects[(obj_ct.id, object_id)] = obj
-        user_resolved.append(ResolvedAssignment(rd, actor, obj_ct, object_id, parent_ref))
-
     team_validated_pairs: set[tuple[int, int]] = set()
-    team_resolved: list[ResolvedAssignment] = []
-    for rd, actor, obj in team_permissions:
-        obj_ct, object_id, parent_ref = _resolve_content_object(obj)
-        if obj is None:
-            validate_global_assignment(rd, actor)
-        else:
+    for is_team, triples in ((False, user_permissions), (True, team_permissions)):
+        for rd, actor, obj in triples:
+            if obj is None:
+                validate_global_assignment(rd, actor)
+                continue
             validate_assignment_actor(actor)
-            assert obj_ct is not None and object_id is not None
-            key = (rd.pk, obj_ct.id)
+            ct = DABContentType.objects.get_for_model(obj)
+            key = (rd.pk, ct.id)
             if key not in validated_pairs:
                 validate_assignment(rd, obj)
                 validated_pairs.add(key)
-            if key not in team_validated_pairs:
+            if is_team and key not in team_validated_pairs:
                 has_team_perm = rd.permissions.filter(codename=permission_registry.team_permission).exists()
                 has_org_member = rd.permissions.filter(codename='member_organization').exists()
-                validate_team_assignment_enabled(obj_ct, has_team_perm=has_team_perm, has_org_member=has_org_member)
+                validate_team_assignment_enabled(ct, has_team_perm=has_team_perm, has_org_member=has_org_member)
                 team_validated_pairs.add(key)
-            content_objects[(obj_ct.id, object_id)] = obj
-        team_resolved.append(ResolvedAssignment(rd, actor, obj_ct, object_id, parent_ref))
 
-    return user_resolved, team_resolved, content_objects
+    resource_ids = _local_object_ansible_ids(obj for _, _, obj in (*user_permissions, *team_permissions))
+    user_resolved, user_objects = _resolve_triples(user_permissions, resource_ids)
+    team_resolved, team_objects = _resolve_triples(team_permissions, resource_ids)
+    return user_resolved, team_resolved, {**user_objects, **team_objects}
 
 
-def _batch_resolve_object_ansible_ids(resolved: Sequence[ResolvedAssignment]) -> dict[tuple[str, str, str], str]:
-    """Resolve local assignment resources in one query for the whole batch.
-
-    Global assignments (content_type is None) are skipped - they have no object_ansible_id.
-    """
-    if not resolved or not django_apps.is_installed('ansible_base.resource_registry'):
-        return {}
-
+def _local_object_ansible_ids(objects: Iterable[ContentObject | None]) -> dict[tuple[str, str, str], str]:
+    """Batch local registered objects before constructing any resolved assignments."""
     object_ids_by_type: dict[tuple[str, str], set[str]] = {}
     services_by_type: dict[tuple[str, str], set[str]] = {}
-    for assignment in resolved:
-        content_type = assignment.content_type
-        if content_type is None:
+    registered: dict[type, bool] = {}
+    for obj in objects:
+        if obj is None or isinstance(obj, RemoteObject):
             continue
-        content_type_key = (content_type.app_label, content_type.model)
-        object_ids_by_type.setdefault(content_type_key, set()).add(assignment.object_id)
-        services_by_type.setdefault(content_type_key, set()).add(content_type.service)
-
-    return resolve_resource_ids(object_ids_by_type, services_by_type)
+        model = type(obj)
+        if model not in registered:
+            registered[model] = has_ansible_id(model)
+        if not registered[model]:
+            continue
+        ct = DABContentType.objects.get_for_model(obj)
+        key = (ct.app_label, ct.model)
+        object_id = str(obj._meta.pk.get_db_prep_value(obj.pk, connection))
+        object_ids_by_type.setdefault(key, set()).add(object_id)
+        services_by_type.setdefault(key, set()).add(ct.service)
+    return resolve_resource_ids(object_ids_by_type, services_by_type) if object_ids_by_type else {}
 
 
 def _lookup_object_roles(resolved: list[ResolvedAssignment]) -> ObjectRoleLookup:
@@ -313,7 +310,6 @@ def _create_assignments(
     user_resolved: list[ResolvedAssignment],
     team_resolved: list[ResolvedAssignment],
     lookup: ObjectRoleLookup,
-    object_ansible_ids: dict[tuple[str, str, str], str],
 ) -> list[AssignmentBase]:
     """Bulk-create user and team assignment objects; return only the newly-created rows.
 
@@ -336,7 +332,7 @@ def _create_assignments(
             role_definition=ra.role_definition,
             content_type=ra.content_type,
             object_id=ra.object_id,
-            object_ansible_id=object_ansible_ids.get((ra.content_type.app_label, ra.content_type.model, ra.object_id)) if ra.content_type else None,
+            object_ansible_id=ra.object_ansible_id,
             created_by=created_by,
         )
         for ra in user_resolved
@@ -354,7 +350,7 @@ def _create_assignments(
             role_definition=ra.role_definition,
             content_type=ra.content_type,
             object_id=ra.object_id,
-            object_ansible_id=object_ansible_ids.get((ra.content_type.app_label, ra.content_type.model, ra.object_id)) if ra.content_type else None,
+            object_ansible_id=ra.object_ansible_id,
             created_by=created_by,
         )
         for ra in team_resolved
@@ -432,7 +428,6 @@ def _check_defer_guard() -> None:
 def _recompute_after_give(
     lookup: ObjectRoleLookup,
     assignments: list[AssignmentBase],
-    prefetch_evaluations: bool = False,
 ) -> None:
     """Run recomputation pass after bulk permission assignment.
 
@@ -456,7 +451,7 @@ def _recompute_after_give(
         roles_to_recompute = ObjectRole.objects.filter(pk__in=[obj_role.pk for obj_role in object_roles_to_update]).prefetch_related(
             'provides_teams__has_roles'
         )
-        recompute_role_evaluations(roles_to_recompute, prefetch_evaluations=prefetch_evaluations)
+        recompute_role_evaluations(roles_to_recompute, prefetch_evaluations=True)
 
 
 def _find_assignments_chunked(
@@ -625,21 +620,22 @@ def give_assignments(
         return []
 
     user_resolved = list(user_resolved)
-    team_resolved = list(team_resolved)
-    object_ansible_ids = _batch_resolve_object_ansible_ids(user_resolved + team_resolved)
-    lookup = _ensure_object_roles(user_resolved + team_resolved)
-    created_assignments = _create_assignments(user_resolved, team_resolved, lookup, object_ansible_ids)
+    resolved = [*user_resolved, *team_resolved]
+    lookup = _ensure_object_roles(resolved)
+    # Audit and signal consumers may request the system user once per row.
+    with cached_system_user():
+        created_assignments = _create_assignments(resolved[: len(user_resolved)], resolved[len(user_resolved) :], lookup)
 
-    _clear_singleton_caches(created_assignments)
+        _clear_singleton_caches(created_assignments)
 
-    _recompute_after_give(lookup, created_assignments)
+        _recompute_after_give(lookup, created_assignments)
 
-    if created_assignments:
-        dab_rbac_assignments_created.send(
-            sender=None,
-            assignments=created_assignments,
-            content_objects=content_objects or {},
-        )
+        if created_assignments:
+            dab_rbac_assignments_created.send(
+                sender=None,
+                assignments=created_assignments,
+                content_objects=content_objects or {},
+            )
 
     return created_assignments
 

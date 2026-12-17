@@ -6,7 +6,8 @@ from django.apps import apps
 
 from ansible_base.lib.utils.apps import is_rbac_installed
 from ansible_base.lib.utils.models import get_system_user
-from ansible_base.resource_registry.models.service_identifier import service_id
+from ansible_base.rbac.remote import RemoteObject, has_ansible_id, resolve_object_identifier
+from ansible_base.resource_registry.models import Resource, service_id
 from ansible_base.resource_registry.resource_server import get_resource_server_config
 from ansible_base.resource_registry.service_client import BaseServiceClient
 
@@ -170,11 +171,7 @@ class ResourceAPIClient(BaseServiceClient):
         if system_user is not None and assignment.created_by_id == system_user.pk:
             data.pop('created_by_ansible_id', None)
 
-        # Remove object_id if object_ansible_id is present to avoid sending both
-        # For registered objects: send only object_ansible_id
-        # For non-registered objects: send only object_id
-        if data.get('object_ansible_id') is not None:
-            data.pop('object_id', None)
+        self._set_assignment_object_identifier(assignment, data)
 
         return self._sync_assignment(data)
 
@@ -183,18 +180,39 @@ class ResourceAPIClient(BaseServiceClient):
         data = {'role_definition': role_definition.name, 'from_service': str(service_id())}
         data[f'{actor._meta.model_name}_ansible_id'] = str(actor.resource.ansible_id)
 
-        if content_object is None:
-            data['object_id'] = None
-        else:
-            ct_cls = apps.get_model('dab_rbac', 'DABContentType')
-            ct = ct_cls.objects.get_for_model(content_object)
-            if ct.service == 'shared':
-                data['object_ansible_id'] = str(content_object.resource.ansible_id)
-            else:
-                # Convert pk to string to handle UUID objects for JSON serialization
-                data["object_id"] = str(content_object.pk)
+        data.update(self._unassignment_object_identifier(content_object))
 
         return self._sync_assignment(data, giving=False)
+
+    @staticmethod
+    def _set_assignment_object_identifier(assignment, data):
+        """Validate serialized IDs before sending either single or bulk grants."""
+        identifier = resolve_object_identifier(assignment.content_type, data.get('object_id'), data.get('object_ansible_id'))
+        if assignment.content_type is not None and data.get('object_ansible_id') not in (None, ''):
+            data['object_ansible_id'] = identifier
+            # Retain the source PK for receivers that represent this type remotely.
+            data['object_id'] = str(assignment.object_id)
+        else:
+            data['object_id'] = identifier
+            data.pop('object_ansible_id', None)
+
+    @staticmethod
+    def _unassignment_object_identifier(content_object):
+        """Use the same type policy for single and bulk removals."""
+        if content_object is None:
+            return {'object_id': None}
+        ct_cls = apps.get_model('dab_rbac', 'DABContentType')
+        content_type = ct_cls.objects.get_for_model(content_object)
+        ansible_id = None
+        if isinstance(content_object, RemoteObject):
+            ansible_id = content_object.ansible_id
+        elif has_ansible_id(type(content_object)):
+            ansible_id = Resource.get_resource_for_object(content_object).ansible_id
+        identifier = resolve_object_identifier(content_type, content_object.pk, ansible_id)
+        data = {'object_id': str(content_object.pk)}
+        if ansible_id not in (None, ''):
+            data['object_ansible_id'] = identifier
+        return data
 
     @staticmethod
     def _get_assignment_actor_type(model_name):
@@ -251,7 +269,8 @@ class ResourceAPIClient(BaseServiceClient):
         actor_field = f'{actor_type}__resource'
         instances = ResourceAPIClient._load_assignment_batch_instances(assignments, assignment_model, actor_field)
         item_by_pk = ResourceAPIClient._get_assignment_batch_items_by_pk(assignments, instances, serializer_class)
-        return [(assignment, item_by_pk[assignment.pk]) for assignment in assignments]
+        instance_by_pk = {instance.pk: instance for instance in instances}
+        return [(instance_by_pk.get(assignment.pk, assignment), item_by_pk[assignment.pk]) for assignment in assignments]
 
     def _group_assignment_instances_by_actor_type(self, assignments):
         """Partition assignments into user and team batches."""
@@ -270,8 +289,7 @@ class ResourceAPIClient(BaseServiceClient):
 
         # Source and creator identify the batch, so carry them once in the wrapper.
         item.pop('from_service', None)
-        if item.get('object_ansible_id') is not None:
-            item.pop('object_id', None)
+        ResourceAPIClient._set_assignment_object_identifier(assignment, item)
         return creator_ansible_id, item
 
     def _group_assignment_items_by_creator(self, assignments_by_type, system_user):
@@ -323,15 +341,7 @@ class ResourceAPIClient(BaseServiceClient):
                 f'{actor_type}_ansible_id': str(actor.resource.ansible_id),
             }
 
-            if content_object is None:
-                item['object_id'] = None
-            else:
-                ct_cls = apps.get_model('dab_rbac', 'DABContentType')
-                content_type = ct_cls.objects.get_for_model(content_object)
-                if content_type.service == 'shared':
-                    item['object_ansible_id'] = str(content_object.resource.ansible_id)
-                else:
-                    item['object_id'] = str(content_object.pk)
+            item.update(self._unassignment_object_identifier(content_object))
 
             groups.setdefault(actor_type, []).append(item)
 

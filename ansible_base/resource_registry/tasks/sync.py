@@ -19,12 +19,11 @@ from django.db.utils import Error, IntegrityError
 from requests import HTTPError
 
 from ansible_base.lib.utils.apps import is_rbac_installed
-from ansible_base.rbac.role_sync_utils import (  # noqa: F401 — re-exported for backward compatibility
+from ansible_base.rbac.remote import resolve_object_identifier
+from ansible_base.rbac.role_sync_utils import (
     AssignmentTuple,
     create_local_assignment,
     delete_local_assignment,
-    get_ansible_id_or_pk,
-    get_content_object,
     get_local_assignments,
 )
 from ansible_base.resource_registry.constants import SHARED_USER_RESOURCE_TYPE
@@ -128,8 +127,7 @@ class RemoteAssignmentFetcher:
         """
         from ansible_base.rbac.models.role import RoleDefinition
 
-        # Keep each target content type so object_id fallbacks can be validated
-        # against the target model's actual primary-key type.
+        # Keep each target type to choose its identifier namespace before reading IDs.
         role_definitions = RoleDefinition.objects.select_related('content_type').filter(name__isnull=False)
         self.local_role_definitions = {role_definition.name: role_definition for role_definition in role_definitions}
         self.local_role_names = set(self.local_role_definitions)
@@ -148,29 +146,16 @@ class RemoteAssignmentFetcher:
             if role_name not in self.local_role_names:
                 logger.debug(f"Skipping remote {assignment_type} assignment with unknown local role: {role_name}")
                 continue
-            object_ansible_id = assignment.get('object_ansible_id')
-            ansible_id_or_pk = object_ansible_id or assignment.get('object_id')
             role_definition = self.local_role_definitions[role_name]
-            if not object_ansible_id and ansible_id_or_pk and role_definition.content_type:
-                # Legacy remote rows may omit object_ansible_id. Validate the
-                # object_id fallback by model type so UUID primary keys remain valid.
-                try:
-                    role_definition.content_type.model_class()._meta.pk.to_python(ansible_id_or_pk)
-                except (TypeError, ValueError, ValidationError) as exc:
-                    actor_id = assignment.get(actor_id_key)
-                    logger.warning(
-                        "Skipping remote %s assignment (actor=%s, role=%s): object_id %r is invalid "
-                        "for the target content type — possible Gateway data corruption: %s",
-                        assignment_type,
-                        actor_id,
-                        role_name,
-                        ansible_id_or_pk,
-                        exc,
-                    )
-                    # The skipped row is not a real revocation; protect its
-                    # matching local assignment during this reconciliation.
-                    self._protected_pairs.add((str(actor_id), role_name, assignment_type))
-                    continue
+            try:
+                ansible_id_or_pk = resolve_object_identifier(role_definition.content_type, assignment.get('object_id'), assignment.get('object_ansible_id'))
+            except (TypeError, ValueError, ValidationError) as exc:
+                actor_id = assignment.get(actor_id_key)
+                logger.warning("Skipping remote %s assignment (actor=%s, role=%s): %s", assignment_type, actor_id, role_name, exc)
+                # An unresolvable row is not a revocation. Preserve matching
+                # local assignments while continuing with valid remote rows.
+                self._protected_pairs.add((str(actor_id), role_name, assignment_type))
+                continue
             self.assignments.add(
                 AssignmentTuple(
                     actor_ansible_id=assignment[actor_id_key],
@@ -698,7 +683,7 @@ class SyncExecutor:
                     if shielded:
                         logger.warning(
                             "Shielding %d local assignment(s) from deletion — their remote counterpart "
-                            "had a corrupted UUID object_id. Will reconcile on next sync cycle.",
+                            "had a missing or invalid object identifier. Will reconcile on next sync cycle.",
                             len(shielded),
                         )
                     to_delete -= shielded

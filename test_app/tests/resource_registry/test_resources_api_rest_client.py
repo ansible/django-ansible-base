@@ -462,3 +462,117 @@ def test_list_team_assignments(resource_client, inv_rd, team, inventory):
             break
 
     assert assignment_found, "Team assignment not found in list results"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('bulk', [False, True])
+def test_sync_assignment_rejects_missing_required_uuid(resource_client, user, organization, org_admin_rd, bulk):
+    assignment = org_admin_rd.give_permission(user, organization)
+    type(assignment).objects.filter(pk=assignment.pk).update(object_ansible_id=None)
+    assignment.object_ansible_id = None
+    with patch.object(resource_client, '_make_request') as request:
+        with pytest.raises(ValueError, match='required object_ansible_id'):
+            if bulk:
+                resource_client.sync_assignments([assignment])
+            else:
+                resource_client.sync_assignment(assignment)
+    request.assert_not_called()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('bulk', [False, True])
+def test_sync_unassignment_registered_nonshared_type_uses_uuid(resource_client, user, bulk):
+    from ansible_base.authentication.models import Authenticator
+    from ansible_base.rbac.models import DABContentType, RoleDefinition
+
+    obj = Authenticator.objects.create(name='Unassign Auth', type='ansible_base.authentication.authenticator_plugins.local')
+    ct = DABContentType.objects.get_for_model(obj)
+    assert ct.service != 'shared'
+    rd = RoleDefinition.objects.create(name='Unassign Auth', content_type=ct, managed=True)
+    with patch.object(resource_client, '_make_request') as request:
+        if bulk:
+            resource_client.sync_unassignments([(rd, user, obj)])
+        else:
+            resource_client.sync_unassignment(rd, user, obj)
+    data = request.call_args.kwargs['data']
+    item = data['assignments'][0] if bulk else data
+    assert item['object_ansible_id'] == str(Resource.get_resource_for_object(obj).ansible_id)
+    assert item['object_id'] == str(obj.pk)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('bulk', [False, True])
+def test_sync_unassignment_preserves_supplied_remote_uuid(resource_client, user, foo_type, bulk):
+    from ansible_base.rbac.remote import RemoteObject
+
+    foo_rd = RoleDefinition.objects.create(name='Remote UUID removal', content_type=foo_type, managed=True)
+    ansible_id = str(uuid.uuid4())
+    obj = RemoteObject(foo_type, 42, ansible_id=ansible_id)
+    with (
+        patch.object(resource_client, '_make_request') as request,
+        patch('ansible_base.rbac.remote.has_ansible_id', side_effect=AssertionError('must trust supplied UUID')),
+    ):
+        if bulk:
+            resource_client.sync_unassignments([(foo_rd, user, obj)])
+        else:
+            resource_client.sync_unassignment(foo_rd, user, obj)
+    data = request.call_args.kwargs['data']
+    item = data['assignments'][0] if bulk else data
+    assert item['object_ansible_id'] == ansible_id
+    assert item['object_id'] == str(obj.pk)
+
+
+@pytest.mark.django_db
+def test_bulk_identifier_validation_reuses_loaded_content_types(resource_client, user, organization, org_admin_rd):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from ansible_base.rbac.models import DABContentType, RoleUserAssignment
+
+    assignment = org_admin_rd.give_permission(user, organization)
+    assignments = list(RoleUserAssignment.objects.filter(pk=assignment.pk))
+    with patch.object(resource_client, '_make_request'), CaptureQueriesContext(connection) as queries:
+        resource_client.sync_assignments(assignments)
+    # The bulk loader joins content types; validation must not reload them per row.
+    assert not any(f'FROM "{DABContentType._meta.db_table}"' in query['sql'] for query in queries)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('bulk', [False, True])
+def test_sync_unassignment_missing_registered_resource_never_uses_pk(resource_client, user, bulk):
+    from ansible_base.authentication.models import Authenticator
+    from ansible_base.rbac.models import DABContentType
+
+    obj = Authenticator.objects.create(name='Missing Resource Auth', type='ansible_base.authentication.authenticator_plugins.local')
+    rd = RoleDefinition.objects.create(name='Missing Resource Auth', content_type=DABContentType.objects.get_for_model(obj), managed=True)
+    Resource.get_resource_for_object(obj).delete()
+    with patch.object(resource_client, '_make_request') as request:
+        with pytest.raises(Resource.DoesNotExist):
+            if bulk:
+                resource_client.sync_unassignments([(rd, user, obj)])
+            else:
+                resource_client.sync_unassignment(rd, user, obj)
+    request.assert_not_called()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('bulk', [False, True])
+@pytest.mark.parametrize('operation', ['give', 'remove'])
+def test_remote_sync_requires_supplied_uuid(resource_client, user, foo_type, bulk, operation):
+    from ansible_base.rbac.remote import RemoteObject
+
+    rd = RoleDefinition.objects.create(name='Remote Missing UUID', content_type=foo_type, managed=True)
+    obj = RemoteObject(foo_type, 42)
+    assignment = rd.give_permission(user, obj)
+    with patch.object(resource_client, '_make_request') as request:
+        with pytest.raises(ValueError, match='required object_ansible_id'):
+            if operation == 'give':
+                if bulk:
+                    resource_client.sync_assignments([assignment])
+                else:
+                    resource_client.sync_assignment(assignment)
+            elif bulk:
+                resource_client.sync_unassignments([(rd, user, obj)])
+            else:
+                resource_client.sync_unassignment(rd, user, obj)
+    request.assert_not_called()

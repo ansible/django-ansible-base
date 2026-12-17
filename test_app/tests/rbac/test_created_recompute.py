@@ -77,10 +77,12 @@ def test_created_recompute_removes_stale_rows_and_adds_missing(rando, organizati
     stale = RoleEvaluation.objects.create(role=member_role, codename='bogus_inventory', content_type_id=_inv_ct_id(), object_id=inv.pk)
     RoleEvaluation.objects.filter(role=org_role, codename='change_inventory', content_type_id=_inv_ct_id(), object_id=inv.pk).delete()
 
-    to_update = object_roles_for_parents({GenericObject(_org_ct_id(), organization.pk)})
+    to_update = object_roles_for_parents({GenericObject(permission_registry.content_type_model.objects.get_for_model(Organization), organization.pk)})
     assert {org_role, member_role} <= to_update
     recompute_role_evaluations_for_created(
-        to_update, look_ahead=GenericObject(_inv_ct_id(), inv.pk), target_parents=[GenericObject(_org_ct_id(), organization.pk)]
+        to_update,
+        look_ahead=GenericObject(permission_registry.content_type_model.objects.get_for_model(Inventory), inv.pk),
+        target_parents=[GenericObject(permission_registry.content_type_model.objects.get_for_model(Organization), organization.pk)],
     )
 
     assert not RoleEvaluation.objects.filter(pk=stale.pk).exists()
@@ -95,5 +97,8 @@ def test_created_recompute_with_no_roles_is_a_no_op(organization, django_assert_
     types_prefetch = TypesPrefetch.from_db()
     with django_assert_num_queries(0):
         recompute_role_evaluations_for_created(
-            [], look_ahead=GenericObject(_inv_ct_id(), 1), target_parents=[GenericObject(_org_ct_id(), organization.pk)], types_prefetch=types_prefetch
+            [],
+            look_ahead=GenericObject(permission_registry.content_type_model.objects.get_for_model(Inventory), 1),
+            target_parents=[GenericObject(permission_registry.content_type_model.objects.get_for_model(Organization), organization.pk)],
+            types_prefetch=types_prefetch,
         )

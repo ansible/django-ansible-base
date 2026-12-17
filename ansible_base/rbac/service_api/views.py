@@ -1,10 +1,9 @@
 from typing import NamedTuple
 
 from crum import impersonate
-from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, connection, models, transaction
 from django.db.models import Q
-from rest_framework import permissions, serializers, status, viewsets
+from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.viewsets import GenericViewSet, mixins
@@ -159,36 +158,13 @@ class BaseSerivceRoleAssignmentViewSet(
                 item['created_by'] = creator
         return source, creator, assignment_data
 
-    @staticmethod
-    def _get_content_object(role_definition, validated_data):
-        """Resolve a target locally, or represent it as a remote object."""
-        if role_definition.content_type_id is None:
-            return None
-
-        object_id = validated_data.get('object_id')
-        if object_id in (None, ''):
-            raise serializers.ValidationError({'object_id': 'Object must be specified for this role assignment'})
-
-        model = role_definition.content_type.model_class()
-        parent_reference = validated_data.get('parent_reference') or None
-        try:
-            if issubclass(model, RemoteObject):
-                return model(content_type=role_definition.content_type, object_id=object_id, parent_reference=parent_reference)
-
-            try:
-                return model.objects.get(pk=object_id)
-            except model.DoesNotExist:
-                return RemoteObject(content_type=role_definition.content_type, object_id=object_id, parent_reference=parent_reference)
-        except (ValueError, TypeError, DjangoValidationError) as exc:
-            raise serializers.ValidationError({'object_id': 'Invalid primary key for this object type.'}) from exc
-
     def _get_permission_triples(self, assignment_data, request_user, check_object_permission=True):
         """Build role/actor/object triples and check access to object-scoped roles."""
         triples = []
         for item in assignment_data:
             role_definition = item['role_definition']
             actor = item[self.assignment_actor_field]
-            content_object = self._get_content_object(role_definition, item)
+            content_object = item['_content_object']
             if check_object_permission and content_object is not None:
                 check_content_obj_permission(request_user, content_object)
             triples.append(BatchPermissionTriple(role_definition, actor, content_object))
@@ -501,8 +477,6 @@ class ServiceObjectDeleteViewSet(viewsets.ViewSet):
             "resource_pk": "4"
         }
         """
-        from ..models import DABContentType
-
         # Validate request data
         serializer_data = {
             'resource_type': request.data.get('resource_type'),

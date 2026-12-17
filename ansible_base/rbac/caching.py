@@ -537,18 +537,18 @@ def recompute_role_evaluations(
     if types_prefetch is None:
         types_prefetch = TypesPrefetch.from_db()
 
-    child_ids_cache = None
-    evaluations_prefetch = None
-    if prefetch_evaluations:
-        object_roles = list(object_roles)
-
-        roles_for_child_cache, evaluations_prefetch = _parse_roles_for_child_cache(object_roles)
-        child_ids_cache = _build_child_ids_cache(roles_for_child_cache, types_prefetch)
-
     updates = EvaluationUpdates()
     roles = iter(object_roles)
     while chunk := list(islice(roles, RECOMPUTE_CHUNK_SIZE)):
-        chunk_prefetch = evaluations_prefetch or EvaluationsPrefetch.from_roles(chunk)
+        chunk_prefetch = EvaluationsPrefetch.from_roles(chunk)
+        child_ids_cache = None
+        if prefetch_evaluations:
+            # Keep evaluation and child caches scoped to this chunk, including
+            # roles inherited through teams, rather than the entire input.
+            roles_for_child_cache = {role.pk: role for role in chunk}
+            for role in chunk:
+                roles_for_child_cache.update((team_role.pk, team_role) for team_role in chunk_prefetch.get_team_roles(role.pk))
+            child_ids_cache = _build_child_ids_cache(roles_for_child_cache, types_prefetch)
         for object_role in chunk:
             updates.collect(
                 object_role,
@@ -559,30 +559,20 @@ def recompute_role_evaluations(
     updates.apply()
 
 
-def _parse_roles_for_child_cache(object_roles: list[ObjectRole]) -> tuple[dict[int, ObjectRole], EvaluationsPrefetch]:
-    """Parse roles for child cache."""
-    roles_for_child_cache = {role.pk: role for role in object_roles}
-    evaluations_prefetch = EvaluationsPrefetch.from_roles(object_roles)
-
-    for role in object_roles:
-        for team_role in evaluations_prefetch.get_team_roles(role.pk):
-            roles_for_child_cache[team_role.pk] = team_role
-    return roles_for_child_cache, evaluations_prefetch
-
-
 def _build_child_ids_cache(roles_for_child_cache, types_prefetch: TypesPrefetch) -> dict[tuple[Any, Any], dict[str, set[Any]]]:
     """Build query groups for child objects."""
     child_query_groups = {}
     child_ids_cache = {}
     for object_role in roles_for_child_cache.values():
+        role_content_type = types_prefetch.get_content_type(object_role.content_type_id)
         for permission in types_prefetch.permissions_for_object_role(object_role):
-            eval_ct_id, child_model, filter_path = object_role.get_child_filters(
-                permission, types_prefetch.get_content_type(object_role.content_type_id), types_prefetch
-            )
+            if permission.content_type_id == object_role.content_type_id:
+                continue
+            eval_ct_id, child_model, filter_path = object_role.get_child_filters(permission, role_content_type, types_prefetch)
             if not eval_ct_id or child_model is None or filter_path is None:
                 continue
             cache_key = (child_model, filter_path)
-            child_query_groups.setdefault(cache_key, set()).add(object_role.object_id)
+            child_query_groups.setdefault(cache_key, set()).add(object_role._native_object_id(role_content_type))
 
     for (child_model, filter_path), parent_ids in child_query_groups.items():
         parent_field = filter_path if filter_path.endswith("_id") else f"{filter_path}_id"

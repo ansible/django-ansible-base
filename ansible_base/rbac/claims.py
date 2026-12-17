@@ -550,7 +550,7 @@ def get_user_claims_hashable_form(claims: dict) -> dict[str, Union[list[str], di
     - Removes the 'objects' section entirely
     - Converts object role references from array indexes to ansible_id values
     - Sorts all collections for deterministic ordering
-    - Uses ansible_id for object references (or id if no ansible_id, for future use)
+    - Uses ansible_id for object references
 
     Returns:
         {
@@ -577,10 +577,7 @@ def get_user_claims_hashable_form(claims: dict) -> dict[str, Union[list[str], di
         for index in object_indexes:
             if index < len(objects_array):
                 obj_data = objects_array[index]
-                # Use ansible_id if available, otherwise fall back to id (for future use)
-                ansible_id = obj_data.get('ansible_id') or str(obj_data.get('id', ''))
-                if ansible_id:
-                    ansible_ids.append(ansible_id)
+                ansible_ids.append(obj_data['ansible_id'])
 
         # Sort ansible_ids for deterministic ordering
         hashable_claims['object_roles'][role_name] = sorted(ansible_ids)  # type: ignore[index]
