@@ -12,7 +12,7 @@ from django.db.models.signals import post_save  # TEMPORARY: see _fire_post_save
 
 from ansible_base.lib.mssql.params import in_chunks
 from ansible_base.lib.utils.bulk import bulk_create_ignoring_conflicts
-from ansible_base.lib.utils.models import current_user_or_system_user
+from ansible_base.lib.utils.models import cached_system_user, current_user_or_system_user
 from ansible_base.rbac.caching import (
     bulk_ancestor_roles,
     compute_team_member_roles,
@@ -428,7 +428,6 @@ def _check_defer_guard() -> None:
 def _recompute_after_give(
     lookup: ObjectRoleLookup,
     assignments: list[AssignmentBase],
-    prefetch_evaluations: bool = False,
 ) -> None:
     """Run recomputation pass after bulk permission assignment.
 
@@ -452,7 +451,7 @@ def _recompute_after_give(
         roles_to_recompute = ObjectRole.objects.filter(pk__in=[obj_role.pk for obj_role in object_roles_to_update]).prefetch_related(
             'provides_teams__has_roles'
         )
-        recompute_role_evaluations(roles_to_recompute, prefetch_evaluations=prefetch_evaluations)
+        recompute_role_evaluations(roles_to_recompute, prefetch_evaluations=True)
 
 
 def _find_assignments_chunked(
@@ -623,18 +622,20 @@ def give_assignments(
     user_resolved = list(user_resolved)
     resolved = [*user_resolved, *team_resolved]
     lookup = _ensure_object_roles(resolved)
-    created_assignments = _create_assignments(resolved[: len(user_resolved)], resolved[len(user_resolved) :], lookup)
+    # Audit and signal consumers may request the system user once per row.
+    with cached_system_user():
+        created_assignments = _create_assignments(resolved[: len(user_resolved)], resolved[len(user_resolved) :], lookup)
 
-    _clear_singleton_caches(created_assignments)
+        _clear_singleton_caches(created_assignments)
 
-    _recompute_after_give(lookup, created_assignments)
+        _recompute_after_give(lookup, created_assignments)
 
-    if created_assignments:
-        dab_rbac_assignments_created.send(
-            sender=None,
-            assignments=created_assignments,
-            content_objects=content_objects or {},
-        )
+        if created_assignments:
+            dab_rbac_assignments_created.send(
+                sender=None,
+                assignments=created_assignments,
+                content_objects=content_objects or {},
+            )
 
     return created_assignments
 
