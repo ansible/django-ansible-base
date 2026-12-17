@@ -311,11 +311,10 @@ class BulkRoleUnassignmentResponseSerializer(serializers.Serializer):
 
 
 class ServiceObjectDeleteRequestSerializer(serializers.Serializer):
-    """A source PK is meaningful only within an explicit service and model."""
+    """Identify the target model and object for assignment cleanup."""
 
-    resource_service = serializers.CharField(help_text='Service namespace of the object, as recorded on its DAB content type.')
     resource_type = serializers.CharField(help_text='Object model as app_label.model.')
-    resource_pk = serializers.CharField(help_text='Primary key in the specified service and model.')
+    resource_pk = serializers.CharField(help_text='Primary key of the specified model.')
     object_ansible_id = serializers.UUIDField(
         required=False, allow_null=True, help_text='Required for registered or remote targets; takes precedence over resource_pk.'
     )
