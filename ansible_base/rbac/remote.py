@@ -184,21 +184,19 @@ class RemoteObject(GenericObject):
 
     def __post_init__(self):
         super().__post_init__()
-        content_type = self.content_type
-        object_id = self.object_id
         # None means this reference carries no UUID; it never authorizes PK fallback.
         if self.ansible_id is not None:
             object.__setattr__(self, 'ansible_id', str(self.ansible_id))
         if not hasattr(self, '_meta'):
-            object.__setattr__(self, '_meta', StandinMeta(content_type, abstract=True))
-        elif content_type.model != self._meta.model_name:
-            raise RuntimeError(f'RemoteObject created with type {content_type} but with type for {self._meta.model_name}')
+            object.__setattr__(self, '_meta', StandinMeta(self.content_type, abstract=True))
+        elif self.content_type.model != self._meta.model_name:
+            raise RuntimeError(f'RemoteObject created with type {self.content_type} but with type for {self._meta.model_name}')
 
         # Raise an early error if the primary key is obviously not valid for the model type
         try:
-            self._meta.pk.to_python(object_id)
+            self._meta.pk.to_python(self.object_id)
         except (ValueError, TypeError, AttributeError) as e:
-            raise ValueError(f"Invalid primary key value {object_id} for type {content_type.pk_field_type}, error: {e}")
+            raise ValueError(f"Invalid primary key value {self.object_id} for type {self.content_type.pk_field_type}, error: {e}")
 
     def __repr__(self):
         return f"<RemoteObject {self.content_type} id={self.object_id}>"
