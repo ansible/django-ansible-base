@@ -321,12 +321,12 @@ def get_parent_ids(instance) -> list[GenericObject]:
         parent_obj = getattr(instance, parent_field_name)
         if parent_obj:
             parent_ct = permission_registry.content_type_model.objects.get_for_model(parent_cls)
-            return [GenericObject(parent_ct.id, parent_obj.pk)] + get_parent_ids(parent_obj)
+            return [GenericObject(parent_ct, parent_obj.pk)] + get_parent_ids(parent_obj)
     else:
         parent_id = getattr(instance, f'{parent_field_name}_id')
         if parent_id:
             parent_ct = permission_registry.content_type_model.objects.get_for_model(parent_cls)
-            return [GenericObject(parent_ct.id, parent_id)]
+            return [GenericObject(parent_ct, parent_id)]
     return []
 
 
@@ -344,7 +344,7 @@ def _get_parent_gfks_for_update(instance):
 
     parent_cls = permission_registry.get_parent_model(instance)
     parent_ct = permission_registry.content_type_model.objects.get_for_model(parent_cls)
-    parent_gfks.append(GenericObject(parent_ct.id, original_parent_id))
+    parent_gfks.append(GenericObject(parent_ct, original_parent_id))
     # Roles on the old parent's own parents (e.g. a namespace's organization) granted on this
     # object too. Rather than walk the old chain, which needs the old parent to still exist
     # (it may be deleted concurrently), recompute every role that holds a cached evaluation
@@ -377,7 +377,7 @@ def post_save_update_obj_permissions(instance, look_ahead: bool = False):
     if to_update:
         if look_ahead:
             obj_ct = permission_registry.content_type_model.objects.get_for_model(instance)
-            target = GenericObject(obj_ct.id, instance.pk)
+            target = GenericObject(obj_ct, instance.pk)
             recompute_role_evaluations_for_created(to_update, look_ahead=target, target_parents=parent_gfks)
         else:
             recompute_role_evaluations(to_update)

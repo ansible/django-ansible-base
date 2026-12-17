@@ -205,7 +205,9 @@ class MyRemoteObject(RemoteObject):
 
 Then you would set `settings.RBAC_REMOTE_OBJECT_CLASS` to the import path for `MyRemoteObject`.
 
-`GenericObject` and `RemoteObject` reference fields are immutable. Construct a remote reference
+`GenericObject` and `RemoteObject` reference fields are immutable. Construct a generic reference
+as `GenericObject(content_type, object_id)`, passing the existing content-type object. Its
+`content_type_id` is derived at construction without a database lookup. Construct a remote reference
 with the owning service's `parent_reference` and `ansible_id` when available. If a service
 response supplies additional information, construct a new reference with those values instead
 of assigning to the existing object's fields. A supplied UUID is preserved without consulting

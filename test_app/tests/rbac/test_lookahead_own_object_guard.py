@@ -26,8 +26,15 @@ def test_role_on_another_object_proposes_nothing_for_the_look_ahead_object(rando
     inv_a_role = ObjectRole.objects.get(role_definition=inv_rd, object_id=inv_a.pk)
     inv_b = Inventory.objects.create(name='inv-b', organization=organization)
 
-    assert inv_a_role.expected_direct_permissions(TypesPrefetch.from_db(), look_ahead=GenericObject(_inv_ct_id(), inv_b.pk)) == set()
-    assert inv_a_role.expected_direct_permissions(TypesPrefetch.from_db(), look_ahead=GenericObject(_inv_ct_id(), inv_a.pk))
+    assert (
+        inv_a_role.expected_direct_permissions(
+            TypesPrefetch.from_db(), look_ahead=GenericObject(permission_registry.content_type_model.objects.get_for_model(Inventory), inv_b.pk)
+        )
+        == set()
+    )
+    assert inv_a_role.expected_direct_permissions(
+        TypesPrefetch.from_db(), look_ahead=GenericObject(permission_registry.content_type_model.objects.get_for_model(Inventory), inv_a.pk)
+    )
 
 
 @pytest.mark.django_db

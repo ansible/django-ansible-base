@@ -35,7 +35,7 @@ def test_create_does_not_recompute_constructed_parent(rando, org_inv_rd):
     assert set(mock_recompute.call_args.args[0]) == {role_b}
     assert role_a not in mock_recompute.call_args.args[0]
     org_ct = permission_registry.content_type_model.objects.get_for_model(Organization)
-    assert list(mock_recompute.call_args.kwargs['target_parents']) == [GenericObject(org_ct.id, org_b.pk)]
+    assert list(mock_recompute.call_args.kwargs['target_parents']) == [GenericObject(org_ct, org_b.pk)]
     assert rando.has_obj_perm(inv, 'change_inventory')
     after = _evaluation_rows()
     recompute_all_role_evaluations()

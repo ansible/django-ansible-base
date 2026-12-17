@@ -1,6 +1,6 @@
 import inspect
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Type, Union
 
 from django.apps import apps
@@ -142,7 +142,7 @@ class StandinMeta:
 
 @dataclass(frozen=True, eq=False)
 class GenericObject:
-    """A reference to one object by its content type id and primary key, without loading the object.
+    """A reference to one object by its content type and primary key, without loading the object.
 
     object_id must be the model's own primary key type (int or UUID), as given by instance.pk,
     because callers compare it with evaluation rows and pick the evaluation table by its type.
@@ -151,8 +151,12 @@ class GenericObject:
     the recompute, which narrows the work to evaluations on that one object.
     """
 
-    content_type_id: int
+    content_type: models.Model
     object_id: int | uuid.UUID | str
+    content_type_id: int = field(init=False)
+
+    def __post_init__(self):
+        object.__setattr__(self, 'content_type_id', self.content_type.id)
 
     @property
     def pk(self):
@@ -170,21 +174,21 @@ class GenericObject:
         return hash((self.content_type_id, self.pk))
 
 
-@dataclass(frozen=True, eq=False, init=False)
+@dataclass(frozen=True, eq=False)
 class RemoteObject(GenericObject):
     """Placeholder for objects that live in another project."""
 
-    content_type: models.Model
-    parent_reference: str | int | None
-    ansible_id: str | None
-    _meta: StandinMeta
+    parent_reference: str | int | None = None
+    ansible_id: str | None = None
+    _meta: StandinMeta = field(init=False, repr=False)
 
-    def __init__(self, content_type: models.Model, object_id: Union[int, str], parent_reference=None, ansible_id: str | None = None):
-        super().__init__(content_type.id, object_id)
-        object.__setattr__(self, 'content_type', content_type)
-        object.__setattr__(self, 'parent_reference', parent_reference)
+    def __post_init__(self):
+        super().__post_init__()
+        content_type = self.content_type
+        object_id = self.object_id
         # None means this reference carries no UUID; it never authorizes PK fallback.
-        object.__setattr__(self, 'ansible_id', str(ansible_id) if ansible_id is not None else None)
+        if self.ansible_id is not None:
+            object.__setattr__(self, 'ansible_id', str(self.ansible_id))
         if not hasattr(self, '_meta'):
             object.__setattr__(self, '_meta', StandinMeta(content_type, abstract=True))
         elif content_type.model != self._meta.model_name:
