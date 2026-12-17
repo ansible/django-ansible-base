@@ -26,7 +26,7 @@ from ansible_base.lib.utils.apps import is_rbac_installed
 from ansible_base.lib.utils.auth import get_organization_model, get_team_model
 from ansible_base.lib.utils.string import is_empty
 from ansible_base.rbac.remote import get_local_resource_services
-from ansible_base.rbac.sync import maybe_reverse_sync_assignments, maybe_reverse_sync_unassignments
+from ansible_base.rbac.sync import maybe_reverse_sync_assignments
 
 from .trigger_definition import TRIGGER_DEFINITION
 
@@ -893,7 +893,6 @@ class ReconcileUser:
     def apply_permissions(self) -> None:
         """See RoleUserAssignmentsCache for more details."""
         assignments_to_sync = []
-        removals_to_sync = []
         for role_name, role_permissions in self.permissions_cache.items():
             if not self.permissions_cache.rd_by_name(role_name):
                 # If we failed to load this role for some reason
@@ -902,16 +901,12 @@ class ReconcileUser:
 
             for content_type_id, content_type_permissions in role_permissions.items():
                 for _object_id, object_with_status in content_type_permissions.items():
-                    if object_with_status['status'] == self.permissions_cache.STATUS_REMOVE:
-                        removals_to_sync.append((self.permissions_cache.rd_by_name(role_name), self.user, object_with_status['object']))
                     assignment = self._apply_permission(object_with_status, role_name)
                     if assignment is not None:
                         assignments_to_sync.append(assignment)
 
         if assignments_to_sync:
             maybe_reverse_sync_assignments(assignments_to_sync)
-        if removals_to_sync:
-            maybe_reverse_sync_unassignments(removals_to_sync)
 
     def _apply_permission(self, object_with_status, role_name) -> Optional[models.Model]:
         """Apply one cached permission change and return newly granted assignments."""
