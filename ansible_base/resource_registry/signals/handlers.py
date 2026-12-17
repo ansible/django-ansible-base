@@ -5,7 +5,6 @@ from contextlib import contextmanager
 from functools import lru_cache
 from typing import Generator
 
-from django.contrib.contenttypes.models import ContentType
 from django.db import connection
 
 from ansible_base.resource_registry.models import Resource, init_resource_from_object
@@ -28,6 +27,8 @@ def get_resource_models():
 
 def remove_resource(sender, instance, **kwargs):
     if _defer_resource_cleanup.active:
+        from django.contrib.contenttypes.models import ContentType
+
         ct_id = ContentType.objects.get_for_model(instance).pk
         _defer_resource_cleanup.pending.append((ct_id, instance.pk))
         return
