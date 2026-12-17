@@ -1,5 +1,3 @@
-from copy import copy
-
 from django.contrib.contenttypes.fields import GenericForeignKey as DjangoGenericForeignKey
 from django.core import checks
 from django.core.exceptions import FieldDoesNotExist, ObjectDoesNotExist
@@ -75,22 +73,17 @@ class FederatedForeignKey(DjangoGenericForeignKey):
         rel_obj = self.get_cached_value(instance, default=None)
 
         if self._should_use_cached_object(instance, rel_obj, ct_id):
-            return self._with_assignment_identity(instance, rel_obj)
+            return rel_obj
 
         if self._is_cached_object_valid(rel_obj, ct_id, pk_val):
-            return self._with_assignment_identity(instance, rel_obj)
-
-        rel_obj = self._fetch_related_object(ct_id, pk_val)
-        self.set_cached_value(instance, rel_obj)
-        return self._with_assignment_identity(instance, rel_obj)
-
-    @staticmethod
-    def _with_assignment_identity(instance, rel_obj):
-        if isinstance(rel_obj, RemoteObject) and hasattr(instance, 'object_ansible_id'):
-            # Prefetch can share a stand-in across assignments; its UUID belongs to this row.
-            rel_obj = copy(rel_obj)
+            if not isinstance(rel_obj, RemoteObject) or not hasattr(instance, 'object_ansible_id'):
+                return rel_obj
             value = instance.object_ansible_id
-            rel_obj.ansible_id = str(value) if value is not None else None
+            if rel_obj.ansible_id == (str(value) if value is not None else None):
+                return rel_obj
+
+        rel_obj = self._fetch_related_object(ct_id, pk_val, instance)
+        self.set_cached_value(instance, rel_obj)
         return rel_obj
 
     def _get_field_values(self, instance):
@@ -124,7 +117,7 @@ class FederatedForeignKey(DjangoGenericForeignKey):
         pk_match = ct_match and str(rel_obj.pk) == str(pk_val)
         return pk_match
 
-    def _fetch_related_object(self, ct_id, pk_val):
+    def _fetch_related_object(self, ct_id, pk_val, instance):
         """Fetch the related object from database or create remote object."""
         if ct_id is None:
             return None
@@ -133,7 +126,12 @@ class FederatedForeignKey(DjangoGenericForeignKey):
         if not ct.is_remote:
             return self._fetch_local_object(ct, pk_val)
         else:
-            return ct.get_object_for_this_type(pk=pk_val)
+            return ct.model_class()(
+                content_type=ct,
+                object_id=pk_val,
+                parent_reference=getattr(instance, 'parent_reference', None),
+                ansible_id=getattr(instance, 'object_ansible_id', None),
+            )
 
     def _fetch_local_object(self, ct, pk_val):
         """Fetch local/shared object with exception handling."""

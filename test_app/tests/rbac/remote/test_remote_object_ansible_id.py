@@ -12,6 +12,7 @@ NOT patch ``object_ansible_id`` onto the rows after the fact -- DAB does both. T
 that contract so the importer can stay a thin triple-builder.
 """
 
+from dataclasses import FrozenInstanceError
 from unittest import mock
 from uuid import uuid4
 
@@ -19,8 +20,15 @@ import pytest
 from django.contrib.contenttypes.models import ContentType
 
 from ansible_base.rbac.models import DABContentType, RoleTeamAssignment, RoleUserAssignment
-from ansible_base.rbac.pipeline import ResolvedAssignment, _resolve_object_ansible_ids, bulk_give_permissions, give_assignments
-from ansible_base.rbac.remote import UNRESOLVED, RemoteObject, has_ansible_id
+from ansible_base.rbac.pipeline import (
+    ResolvedAssignment,
+    _local_object_ansible_ids,
+    _resolve_triples,
+    bulk_give_permissions,
+    bulk_remove_permissions,
+    give_assignments,
+)
+from ansible_base.rbac.remote import GenericObject, RemoteObject, has_ansible_id
 from ansible_base.resource_registry.models import Resource
 
 
@@ -96,22 +104,6 @@ def test_has_ansible_id_is_a_type_level_fact(organization, inventory, django_ass
 
 
 @pytest.mark.django_db
-def test_unresolved_default_and_explicit_none_both_store_null_for_remote(foo_type, foo_rd, rando):
-    """The UNRESOLVED default and an explicit ansible_id=None both persist NULL for a remote object.
-
-    The distinction between them is intent (not-supplied vs known-absent), not stored value: a
-    remote type is never expected to resolve locally, so either way the field is NULL and the type
-    says so. Synchronization separately rejects a missing remote UUID.
-    """
-    unresolved = foo_rd.give_permission(rando, RemoteObject(content_type=foo_type, object_id=21))  # UNRESOLVED default
-    explicit_none = foo_rd.give_permission(rando, RemoteObject(content_type=foo_type, object_id=22, ansible_id=None))
-
-    for assignment in (unresolved, explicit_none):
-        assignment.refresh_from_db()
-        assert assignment.object_ansible_id is None
-
-
-@pytest.mark.django_db
 def test_local_object_ansible_id_still_from_registry(org_inv_rd, rando, organization):
     """Regression: a local object still gets its object_ansible_id from the Resource registry.
 
@@ -128,35 +120,6 @@ def test_local_object_ansible_id_still_from_registry(org_inv_rd, rando, organiza
     assert str(assignment.object_ansible_id) == str(resource.ansible_id)
 
 
-@pytest.mark.parametrize(
-    'global_assignment,supplied,batch_id,expected',
-    [
-        (True, 'ignored', 'batch-uuid', None),
-        (True, UNRESOLVED, None, None),
-        (False, 'explicit-uuid', 'batch-uuid', 'explicit-uuid'),
-        (False, None, 'batch-uuid', None),
-        (False, UNRESOLVED, 'batch-uuid', 'batch-uuid'),
-        (False, UNRESOLVED, None, None),
-    ],
-)
-def test_resolve_object_ansible_ids_preserves_assignment_identity(global_assignment, supplied, batch_id, expected):
-    ct = None if global_assignment else mock.Mock(pk=3, app_label='test_app', model='organization', is_remote=False)
-    original = ResolvedAssignment(mock.Mock(pk=1), mock.Mock(pk=2), ct, None if global_assignment else '42', '', supplied)
-    batch = {('test_app', 'organization', '42'): batch_id} if batch_id is not None else {}
-
-    with (
-        mock.patch('ansible_base.rbac.pipeline.has_ansible_id', return_value=True),
-        mock.patch('ansible_base.rbac.pipeline.resolve_resource_ids', return_value=batch),
-    ):
-        [filled] = _resolve_object_ansible_ids([original])
-
-    assert filled.object_ansible_id == expected
-    assert filled.object_ansible_id is not UNRESOLVED
-    assert filled == original
-    assert hash(filled) == hash(original)
-    assert original.object_ansible_id is supplied
-
-
 @pytest.mark.django_db
 def test_pk_fallback_requires_known_local_unregistered_type(foo_type, organization, inventory):
     from ansible_base.rbac.remote import object_id_fallback_allowed_for_content_type
@@ -171,29 +134,22 @@ def test_pk_fallback_requires_known_local_unregistered_type(foo_type, organizati
 
 
 @pytest.mark.django_db
-def test_resolve_object_ansible_ids_batches_all_actors(organization, inventory, rando, team, foo_type, django_assert_num_queries):
+def test_local_ids_are_batched_before_assignment_construction(organization, inventory, rando, team, foo_type, django_assert_num_queries):
     org_ct = DABContentType.objects.get_for_model(organization)
-    inv_ct = DABContentType.objects.get_for_model(inventory)
-    uuid = str(Resource.get_resource_for_object(organization).ansible_id)
+    DABContentType.objects.get_for_model(inventory)
+    ansible_id = str(Resource.get_resource_for_object(organization).ansible_id)
+    remote = RemoteObject(foo_type, 42, ansible_id='source-uuid')
+    missing_remote = RemoteObject(foo_type, 43)
     rd = mock.Mock(pk=1)
-    assignments = [
-        ResolvedAssignment(rd, rando, org_ct, str(organization.pk), ''),
-        ResolvedAssignment(rd, team, org_ct, str(organization.pk), ''),
-        ResolvedAssignment(rd, rando, inv_ct, str(inventory.pk), ''),
-        ResolvedAssignment(rd, rando, foo_type, '42', '', 'remote-uuid'),
-        ResolvedAssignment(rd, rando, foo_type, '43', ''),
-        ResolvedAssignment(rd, rando, None, None, '', 'ignored'),
-        ResolvedAssignment(rd, rando, org_ct, str(organization.pk), '', None),
-        ResolvedAssignment(rd, rando, org_ct, '-1', ''),
-    ]
+    triples = [(rd, rando, organization), (rd, team, organization), (rd, rando, inventory), (rd, rando, remote), (rd, rando, missing_remote), (rd, rando, None)]
     with django_assert_num_queries(1):
-        resolved = _resolve_object_ansible_ids(assignments)
-    assert [ra.object_ansible_id for ra in resolved] == [uuid, uuid, None, 'remote-uuid', None, None, None, None]
-    assert resolved == assignments
-    assert assignments[0].object_ansible_id is UNRESOLVED
-    # Reusing a resolved batch needs no queries and preserves its values.
+        resource_ids = _local_object_ansible_ids(obj for _, _, obj in triples)
+    assert resource_ids == {(org_ct.app_label, org_ct.model, str(organization.pk)): ansible_id}
     with django_assert_num_queries(0):
-        assert [ra.object_ansible_id for ra in _resolve_object_ansible_ids(resolved)] == [ra.object_ansible_id for ra in resolved]
+        resolved, _ = _resolve_triples(triples, resource_ids)
+    assert [assignment.object_ansible_id for assignment in resolved] == [ansible_id, ansible_id, None, 'source-uuid', None, None]
+    assert remote.ansible_id == 'source-uuid'
+    assert missing_remote.ansible_id is None
 
 
 @pytest.mark.django_db
@@ -208,10 +164,80 @@ def test_give_assignments_preserves_iterator_inputs(foo_type, foo_rd, rando, tea
     assert str(RoleTeamAssignment.objects.get(team=team, role_definition=foo_rd, object_id='43').object_ansible_id) == team_uuid
 
 
-def test_supplied_uuid_skips_type_classification():
-    ct = mock.Mock()
-    assignment = ResolvedAssignment(mock.Mock(pk=1), mock.Mock(pk=2), ct, '42', '', 'source-uuid')
-    with mock.patch.object(type(ct), 'is_remote', new_callable=mock.PropertyMock, create=True) as is_remote:
-        is_remote.side_effect = AssertionError('supplied UUID must not require type classification')
-        [resolved] = _resolve_object_ansible_ids([assignment])
-    assert resolved.object_ansible_id == 'source-uuid'
+@pytest.mark.django_db
+@pytest.mark.parametrize('ansible_id', [None, 'source-uuid'])
+def test_remote_reference_never_triggers_local_resolution(foo_type, ansible_id, django_assert_num_queries):
+    obj = RemoteObject(foo_type, 42, ansible_id=ansible_id)
+    with (
+        mock.patch('ansible_base.rbac.pipeline.has_ansible_id', side_effect=AssertionError('remote registration is not local')),
+        django_assert_num_queries(0),
+    ):
+        assert _local_object_ansible_ids([obj]) == {}
+    assert obj.ansible_id == ansible_id
+
+
+@pytest.mark.django_db
+def test_resolved_writes_do_not_reinterpret_none(organization, org_inv_rd, rando):
+    ct = DABContentType.objects.get_for_model(organization)
+    assignment = ResolvedAssignment(org_inv_rd, rando, ct, str(organization.pk), '', None)
+    with mock.patch('ansible_base.rbac.pipeline._local_object_ansible_ids', side_effect=AssertionError('already resolved')):
+        [created] = give_assignments(user_resolved=[assignment])
+    created.refresh_from_db()
+    assert created.object_ansible_id is None
+
+
+@pytest.mark.django_db
+def test_removal_needs_no_uuid_lookup(organization, org_inv_rd, rando):
+    org_inv_rd.give_permission(rando, organization)
+    with mock.patch('ansible_base.rbac.pipeline.resolve_resource_ids', side_effect=AssertionError('removal only needs identity')):
+        removed = bulk_remove_permissions(user_permissions=iter([(org_inv_rd, rando, organization)]))
+    assert len(removed) == 1
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('attribute', ['content_type_id', 'object_id', 'content_type', 'parent_reference', 'ansible_id', '_meta'])
+@pytest.mark.parametrize('dynamic', [False, True])
+def test_remote_reference_fields_are_immutable(foo_type, attribute, dynamic):
+    cls = foo_type.model_class() if dynamic else RemoteObject
+    obj = cls(foo_type, 42, ansible_id='source-uuid')
+    with pytest.raises(FrozenInstanceError):
+        setattr(obj, attribute, None)
+    with pytest.raises(FrozenInstanceError):
+        delattr(obj, attribute)
+
+
+@pytest.mark.parametrize('attribute', ['content_type_id', 'object_id'])
+def test_generic_reference_is_immutable(attribute):
+    obj = GenericObject(1, 42)
+    with pytest.raises(FrozenInstanceError):
+        setattr(obj, attribute, 43)
+    with pytest.raises(FrozenInstanceError):
+        delattr(obj, attribute)
+
+
+@pytest.mark.django_db
+def test_reference_equality_ignores_uuid_and_parent(foo_type):
+    first = RemoteObject(foo_type, 42, parent_reference='one', ansible_id='first')
+    second = RemoteObject(foo_type, '42', parent_reference='two', ansible_id='second')
+    generic = GenericObject(foo_type.id, 42)
+    assert first == second == generic
+    assert len({first, second, generic}) == 1
+
+
+class CustomRemoteObject(RemoteObject):
+    def source_identity(self):
+        return self.content_type.service, self.pk, self.ansible_id
+
+
+@pytest.mark.django_db
+def test_custom_remote_class_survives_reload(foo_type, foo_rd, rando, settings, monkeypatch):
+    from ansible_base.rbac import remote
+
+    settings.RBAC_REMOTE_OBJECT_CLASS = __name__ + '.CustomRemoteObject'
+    monkeypatch.setattr(remote, '_REMOTE_STANDIN_CACHE', {})
+    obj = foo_type.model_class()(foo_type, 42, ansible_id=str(uuid4()))
+    assignment = foo_rd.give_permission(rando, obj)
+    loaded = RoleUserAssignment.objects.prefetch_related('content_object').get(pk=assignment.pk)
+    assert isinstance(loaded.content_object, CustomRemoteObject)
+    assert loaded.content_object.source_identity() == obj.source_identity()
+    assert loaded.content_object is loaded.content_object
