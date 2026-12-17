@@ -126,7 +126,9 @@ def _assert_lookahead_on_org_keeps_rows(member_role, organization):
     """A look-ahead recompute targeting the organization must not drop any row of a full recompute."""
     recompute_all_role_evaluations()
     before = _evaluation_rows()
-    recompute_role_evaluations_for_created([member_role], look_ahead=GenericObject(_org_ct_id(), organization.pk), target_parents=[])
+    recompute_role_evaluations_for_created(
+        [member_role], look_ahead=GenericObject(permission_registry.content_type_model.objects.get_for_model(Organization), organization.pk), target_parents=[]
+    )
     assert _evaluation_rows() == before
 
 

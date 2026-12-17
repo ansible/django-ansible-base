@@ -83,7 +83,7 @@ def test_remote_child_id_list_query_is_narrowed(rando, organization):
     org_role = ObjectRole.objects.get(role_definition=org_foo_rd, object_id=organization.pk)
 
     with CaptureQueriesContext(connection) as ctx:
-        expected = org_role.expected_direct_permissions(TypesPrefetch.from_db(), look_ahead=GenericObject(foo_type.id, 42))
+        expected = org_role.expected_direct_permissions(TypesPrefetch.from_db(), look_ahead=GenericObject(foo_type, 42))
 
     assert expected == {('view_foo', foo_type.id, 42), ('change_foo', foo_type.id, 42)}
     # SQL Server uses [brackets], PostgreSQL uses "quotes"

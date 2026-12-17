@@ -206,9 +206,9 @@ def test_remote_reference_fields_are_immutable(foo_type, attribute, dynamic):
         delattr(obj, attribute)
 
 
-@pytest.mark.parametrize('attribute', ['content_type_id', 'object_id'])
+@pytest.mark.parametrize('attribute', ['content_type', 'content_type_id', 'object_id'])
 def test_generic_reference_is_immutable(attribute):
-    obj = GenericObject(1, 42)
+    obj = GenericObject(DABContentType(id=1), 42)
     with pytest.raises(FrozenInstanceError):
         setattr(obj, attribute, 43)
     with pytest.raises(FrozenInstanceError):
@@ -219,7 +219,7 @@ def test_generic_reference_is_immutable(attribute):
 def test_reference_equality_ignores_uuid_and_parent(foo_type):
     first = RemoteObject(foo_type, 42, parent_reference='one', ansible_id='first')
     second = RemoteObject(foo_type, '42', parent_reference='two', ansible_id='second')
-    generic = GenericObject(foo_type.id, 42)
+    generic = GenericObject(foo_type, 42)
     assert first == second == generic
     assert len({first, second, generic}) == 1
 
