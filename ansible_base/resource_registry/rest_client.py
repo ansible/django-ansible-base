@@ -191,7 +191,8 @@ class ResourceAPIClient(BaseServiceClient):
         identifier = resolve_object_identifier(assignment.content_type, data.get('object_id'), data.get('object_ansible_id'))
         if assignment.content_type is not None and data.get('object_ansible_id') not in (None, ''):
             data['object_ansible_id'] = identifier
-            data.pop('object_id', None)
+            # Retain the source PK for receivers that represent this type remotely.
+            data['object_id'] = str(assignment.object_id)
         else:
             data['object_id'] = identifier
             data.pop('object_ansible_id', None)
@@ -214,7 +215,10 @@ class ResourceAPIClient(BaseServiceClient):
 
             ansible_id = Resource.get_resource_for_object(content_object).ansible_id
         identifier = resolve_object_identifier(content_type, content_object.pk, ansible_id)
-        return {'object_ansible_id' if ansible_id not in (None, '') else 'object_id': identifier}
+        data = {'object_id': str(content_object.pk)}
+        if ansible_id not in (None, ''):
+            data['object_ansible_id'] = identifier
+        return data
 
     @staticmethod
     def _get_assignment_actor_type(model_name):
@@ -366,9 +370,19 @@ class ResourceAPIClient(BaseServiceClient):
         content_type = DABContentType.objects.get_for_model(content_object)
 
         data = {
+            'resource_service': content_type.service,
             'resource_type': f'{content_type.app_label}.{content_type.model}',
             'resource_pk': str(content_object.pk),  # Convert pk to string for JSON serialization
         }
+
+        if hasattr(content_object, '_rbac_object_ansible_id'):
+            from ansible_base.rbac.remote import resolve_object_identifier
+
+            ansible_id = resolve_object_identifier(content_type, content_object.pk, content_object._rbac_object_ansible_id)
+        else:
+            ansible_id = self._unassignment_object_identifier(content_object).get('object_ansible_id')
+        if ansible_id is not None:
+            data['object_ansible_id'] = str(ansible_id)
 
         # Make single API call to the new object-delete endpoint
         response = self._make_request("post", "object-delete/", data=data)

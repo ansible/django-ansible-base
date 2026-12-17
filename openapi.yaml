@@ -4192,11 +4192,24 @@ paths:
 
         Expected request data:
         {
+            "resource_service": "awx",
             "resource_type": "main.inventory",
             "resource_pk": "4"
         }
       tags:
       - service-index
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ServiceObjectDeleteRequest'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/ServiceObjectDeleteRequest'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/ServiceObjectDeleteRequest'
+        required: true
       security:
       - BearerAuthentication: []
       - OAuth2_Authentication: []
@@ -7887,6 +7900,30 @@ components:
       required:
       - service_id
       - service_type
+    ServiceObjectDeleteRequest:
+      type: object
+      description: A source PK is meaningful only within an explicit service and model.
+      properties:
+        resource_service:
+          type: string
+          description: Service namespace of the object, as recorded on its DAB content
+            type.
+        resource_type:
+          type: string
+          description: Object model as app_label.model.
+        resource_pk:
+          type: string
+          description: Primary key in the specified service and model.
+        object_ansible_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: Required for registered or remote targets; takes precedence
+            over resource_pk.
+      required:
+      - resource_pk
+      - resource_service
+      - resource_type
     ServiceRoleTeamAssignment:
       type: object
       properties:

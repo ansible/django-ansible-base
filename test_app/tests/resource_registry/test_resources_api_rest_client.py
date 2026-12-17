@@ -497,7 +497,7 @@ def test_sync_unassignment_registered_nonshared_type_uses_uuid(resource_client, 
     data = request.call_args.kwargs['data']
     item = data['assignments'][0] if bulk else data
     assert item['object_ansible_id'] == str(Resource.get_resource_for_object(obj).ansible_id)
-    assert 'object_id' not in item
+    assert item['object_id'] == str(obj.pk)
 
 
 @pytest.mark.django_db
@@ -519,7 +519,7 @@ def test_sync_unassignment_preserves_supplied_remote_uuid(resource_client, user,
     data = request.call_args.kwargs['data']
     item = data['assignments'][0] if bulk else data
     assert item['object_ansible_id'] == ansible_id
-    assert 'object_id' not in item
+    assert item['object_id'] == str(obj.pk)
 
 
 @pytest.mark.django_db

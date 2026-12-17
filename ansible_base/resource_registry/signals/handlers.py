@@ -2,7 +2,6 @@ import logging
 import threading
 from collections import defaultdict
 from contextlib import contextmanager
-from functools import lru_cache
 from typing import Generator
 
 from django.db import connection
@@ -14,7 +13,6 @@ from ansible_base.resource_registry.utils.sync_to_resource_server import sync_to
 logger = logging.getLogger('ansible_base.resource_registry.signals.handlers')
 
 
-@lru_cache(maxsize=1)
 def get_resource_models():
     resource_models = set()
     registry = get_registry()
@@ -34,6 +32,8 @@ def remove_resource(sender, instance, **kwargs):
         return
     try:
         resource = Resource.get_resource_for_object(instance)
+        # RBAC's post-delete cleanup can run after this receiver removed the Resource.
+        instance._rbac_object_ansible_id = resource.ansible_id
         resource.delete()
     except Resource.DoesNotExist:
         return
