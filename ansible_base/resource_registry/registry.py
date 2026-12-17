@@ -97,9 +97,8 @@ class ResourceConfig:
 
 
 class ResourceRegistry:
-    registry = {}
-
     def __init__(self, resource_list: List[ResourceConfig], service_api_config: ServiceAPIConfig = None):
+        self.registry = {}
         self.api_config = service_api_config
         for r in resource_list:
             self.registry[r.model_label] = r
