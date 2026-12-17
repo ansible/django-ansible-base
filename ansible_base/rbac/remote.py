@@ -1,6 +1,6 @@
-import enum
 import inspect
 import uuid
+from dataclasses import dataclass
 from typing import Type, Union
 
 from django.apps import apps
@@ -8,34 +8,6 @@ from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.db import models
 from django.utils.module_loading import import_string
-
-
-class _Unresolved(enum.Enum):
-    """Sentinel type: an ansible_id that has not been determined yet.
-
-    This is deliberately distinct from ``None``. ``None`` is a positive statement -- "this object
-    has no ansible_id" (its type is not a synchronized resource type). ``UNRESOLVED`` means "nobody
-    has said yet," which lets resolution be deferred and then answered from the type: resolve it for
-    a synchronized type, or settle on ``None`` for a type that never has one. Keeping the two apart
-    is what stops a stored NULL from being ambiguous (see has_ansible_id).
-
-    An ``enum`` member is used so static typing narrows ``x is UNRESOLVED`` / ``x is not UNRESOLVED``.
-    """
-
-    token = 0
-
-    def __repr__(self) -> str:
-        return 'UNRESOLVED'
-
-    def __bool__(self) -> bool:
-        return False
-
-
-UNRESOLVED = _Unresolved.token
-
-# A resolved ansible_id (a UUID string), a positive "no ansible_id" (None), or the not-yet-known
-# sentinel. Used wherever an ansible_id is carried before it has been resolved to a concrete value.
-ObjectAnsibleId = Union[str, None, _Unresolved]
 
 
 def has_ansible_id(model_class: Type[models.Model]) -> bool:
@@ -168,6 +140,7 @@ class StandinMeta:
         self.pk = StandInPK(ct)
 
 
+@dataclass(frozen=True, eq=False)
 class GenericObject:
     """A reference to one object by its content type id and primary key, without loading the object.
 
@@ -178,9 +151,8 @@ class GenericObject:
     the recompute, which narrows the work to evaluations on that one object.
     """
 
-    def __init__(self, content_type_id: int, object_id: int | uuid.UUID | str):
-        self.content_type_id = content_type_id
-        self.object_id = object_id
+    content_type_id: int
+    object_id: int | uuid.UUID | str
 
     @property
     def pk(self):
@@ -198,27 +170,25 @@ class GenericObject:
         return hash((self.content_type_id, self.pk))
 
 
+@dataclass(frozen=True, eq=False, init=False)
 class RemoteObject(GenericObject):
     """Placeholder for objects that live in another project."""
 
-    def __init__(self, content_type: models.Model, object_id: Union[int, str], parent_reference=None, ansible_id: ObjectAnsibleId = UNRESOLVED):
+    content_type: models.Model
+    parent_reference: str | int | None
+    ansible_id: str | None
+    _meta: StandinMeta
+
+    def __init__(self, content_type: models.Model, object_id: Union[int, str], parent_reference=None, ansible_id: str | None = None):
         super().__init__(content_type.id, object_id)
-        self.content_type = content_type
-        # Since object is remote, we do not have its properties here, so a pointer to the parent can be specified here
-        self.parent_reference = parent_reference
-        # The resource UUID (ansible_id) of this remote object. A remote object does not exist in the
-        # local Resource registry, so DAB cannot look its ansible_id up -- the caller, which received
-        # the object from the owning service, is the only source of truth for it. Three states:
-        #   a UUID    -- the known value, stored verbatim on the assignment's object_ansible_id
-        #   None      -- a positive assertion that this object has no ansible_id
-        #   UNRESOLVED -- the default: not supplied; remote UUIDs cannot be resolved locally
-        self.ansible_id = str(ansible_id) if ansible_id not in (None, UNRESOLVED) else ansible_id
+        object.__setattr__(self, 'content_type', content_type)
+        object.__setattr__(self, 'parent_reference', parent_reference)
+        # None means this reference carries no UUID; it never authorizes PK fallback.
+        object.__setattr__(self, 'ansible_id', str(ansible_id) if ansible_id is not None else None)
         if not hasattr(self, '_meta'):
-            # If object is created without a type-specific subclass, do the best we can
-            self._meta = StandinMeta(content_type, abstract=True)
-        else:
-            if content_type.model != self._meta.model_name:
-                raise RuntimeError(f'RemoteObject created with type {content_type} but with type for {self._meta.model_name}')
+            object.__setattr__(self, '_meta', StandinMeta(content_type, abstract=True))
+        elif content_type.model != self._meta.model_name:
+            raise RuntimeError(f'RemoteObject created with type {content_type} but with type for {self._meta.model_name}')
 
         # Raise an early error if the primary key is obviously not valid for the model type
         try:

@@ -205,6 +205,13 @@ class MyRemoteObject(RemoteObject):
 
 Then you would set `settings.RBAC_REMOTE_OBJECT_CLASS` to the import path for `MyRemoteObject`.
 
+`GenericObject` and `RemoteObject` reference fields are immutable. Construct a remote reference
+with the owning service's `parent_reference` and `ansible_id` when available. If a service
+response supplies additional information, construct a new reference with those values instead
+of assigning to the existing object's fields. A supplied UUID is preserved without consulting
+the local resource registry. `ansible_id=None` means the reference carries no UUID; it does not
+authorize primary-key fallback for synchronization of a remote object.
+
 #### Add the Resource API URLs
 
 ```

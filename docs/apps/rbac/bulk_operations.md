@@ -121,6 +121,16 @@ bulk_remove_permissions(
 Bulk-deletes assignments, cleans up orphaned ObjectRoles, and runs a single
 recomputation pass. Same constraints as `bulk_give_permissions`.
 
+`bulk_give_permissions` batches UUID lookup for locally registered resource types before
+constructing immutable resolved assignments. Remote references must carry any UUID supplied
+by their owning service; no local lookup is attempted for them. Removal matching does not
+look up resource UUIDs.
+
+Callers of the lower-level `give_assignments` API must explicitly provide
+`ResolvedAssignment.object_ansible_id` (a UUID string or `None`). This API writes the supplied
+values without resolving them again. `None` never grants permission to fall back to a primary
+key; synchronization still enforces the target type's identity requirements.
+
 ### When to use bulk methods vs `defer_rbac_computations`
 
 These APIs handle different concerns:

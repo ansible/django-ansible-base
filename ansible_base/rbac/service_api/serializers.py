@@ -8,7 +8,6 @@ from rest_framework import serializers
 from ..api.fields import ActorAnsibleIdField
 from ..models import DABContentType, DABPermission, RoleDefinition, RoleTeamAssignment, RoleUserAssignment
 from ..policies import check_content_obj_permission
-from ..remote import UNRESOLVED
 
 
 class ObjectAnsibleIdField(serializers.Field):
@@ -46,7 +45,7 @@ def resolve_assignment_object(role_definition, data):
                 content_type=ct,
                 object_id=object_id,
                 parent_reference=data.get('parent_reference') or None,
-                ansible_id=ansible_id if ansible_id is not None else UNRESOLVED,
+                ansible_id=ansible_id,
             )
         except (ValueError, TypeError, DjangoValidationError) as exc:
             raise serializers.ValidationError({'object_id': 'Invalid primary key for this object type.'}) from exc

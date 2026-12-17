@@ -200,7 +200,7 @@ class ResourceAPIClient(BaseServiceClient):
     @staticmethod
     def _unassignment_object_identifier(content_object):
         """Use the same type policy for single and bulk removals."""
-        from ansible_base.rbac.remote import UNRESOLVED, RemoteObject, has_ansible_id, resolve_object_identifier
+        from ansible_base.rbac.remote import RemoteObject, has_ansible_id, resolve_object_identifier
 
         if content_object is None:
             return {'object_id': None}
@@ -208,8 +208,7 @@ class ResourceAPIClient(BaseServiceClient):
         content_type = ct_cls.objects.get_for_model(content_object)
         ansible_id = None
         if isinstance(content_object, RemoteObject):
-            if content_object.ansible_id is not UNRESOLVED:
-                ansible_id = content_object.ansible_id
+            ansible_id = content_object.ansible_id
         elif has_ansible_id(type(content_object)):
             from ansible_base.resource_registry.models import Resource
 
