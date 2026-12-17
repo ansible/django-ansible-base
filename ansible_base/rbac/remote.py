@@ -10,6 +10,17 @@ from django.db import models
 from django.utils.module_loading import import_string
 
 
+def get_resource_registry():
+    """Resource registry is another DAB app, and this returns its registry."""
+    if not apps.is_installed('ansible_base.resource_registry'):
+        return None
+
+    # Extremely risky situation around circular imports
+    from ansible_base.resource_registry.registry import get_registry
+
+    return get_registry()
+
+
 def has_ansible_id(model_class: Type[models.Model]) -> bool:
     """Whether a local Django model is registered in the configured ResourceRegistry.
 
@@ -248,17 +259,6 @@ def get_remote_base_class() -> Type[RemoteObject]:
     if remote_cls:
         return import_string(remote_cls)
     return RemoteObject
-
-
-def get_resource_registry():
-    """Resource registry is another DAB app, and this returns its registry."""
-    if not apps.is_installed('ansible_base.resource_registry'):
-        return None
-
-    # Extremely risky situation around circular imports
-    from ansible_base.resource_registry.registry import get_registry
-
-    return get_registry()
 
 
 def get_local_resource_prefix() -> str:
