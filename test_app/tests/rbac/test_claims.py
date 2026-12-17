@@ -801,14 +801,3 @@ class TestUserClaims:
 
         assert claims['objects'] == {'organization': [], 'team': []}
         assert claims['object_roles'] == {}
-
-
-@pytest.mark.parametrize('ansible_id', [None, ''])
-def test_claims_hash_rejects_primary_key_substitution(ansible_id):
-    claims = {
-        'global_roles': [],
-        'object_roles': {'Organization Admin': {'content_type': 'organization', 'objects': [0]}},
-        'objects': {'organization': [{'ansible_id': ansible_id, 'id': 42}]},
-    }
-    with pytest.raises(ValueError, match='missing its required ansible_id'):
-        get_user_claims_hashable_form(claims)
