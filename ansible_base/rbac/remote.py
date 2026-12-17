@@ -5,8 +5,8 @@ from typing import Type, Union
 
 from django.apps import apps
 from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
 from django.db import models
-from django.utils.functional import cached_property
 from django.utils.module_loading import import_string
 
 
@@ -17,7 +17,7 @@ class _Unresolved(enum.Enum):
     has no ansible_id" (its type is not a synchronized resource type). ``UNRESOLVED`` means "nobody
     has said yet," which lets resolution be deferred and then answered from the type: resolve it for
     a synchronized type, or settle on ``None`` for a type that never has one. Keeping the two apart
-    is what stops a stored NULL from being ambiguous (see GenericObject.has_ansible_id).
+    is what stops a stored NULL from being ambiguous (see has_ansible_id).
 
     An ``enum`` member is used so static typing narrows ``x is UNRESOLVED`` / ``x is not UNRESOLVED``.
     """
@@ -38,31 +38,25 @@ UNRESOLVED = _Unresolved.token
 ObjectAnsibleId = Union[str, None, _Unresolved]
 
 
-def has_ansible_id(content_type) -> bool:
-    """Whether this type has an ansible_id in the local Resource registry.
+def has_ansible_id(model_class: Type[models.Model]) -> bool:
+    """Whether a local Django model is registered in the configured ResourceRegistry.
 
-    This describes the type, not the presence of an individual Resource row.
-    Remote types cannot resolve locally and return False; this does not
-    authorize primary-key fallback for them.
+    Resolve the class through Django's apps registry, never database metadata or
+    individual Resource rows. Remote stand-ins are not local model classes.
     """
-    if content_type is None or content_type.is_remote:
-        return False
+    if not inspect.isclass(model_class) or not issubclass(model_class, models.Model):
+        raise TypeError('has_ansible_id requires a local Django model class')
+    model_class = apps.get_model(model_class._meta.app_label, model_class._meta.model_name)
     registry = get_resource_registry()
     if registry is None:
+        if apps.is_installed('ansible_base.resource_registry'):
+            raise ImproperlyConfigured('ANSIBLE_BASE_RESOURCE_CONFIG_MODULE is required to determine resource registration')
         return False
     try:
-        model = content_type.model_class()
-    except LookupError:
-        return False
-    try:
-        registry.get_config_for_model(model=model)
+        registry.get_config_for_model(model=model_class)
     except KeyError:
         return False
     return True
-
-
-# Compatibility for callers using the original name introduced with remote IDs.
-object_ansible_id_expected_for_content_type = has_ansible_id
 
 
 def object_id_fallback_allowed_for_content_type(content_type) -> bool:
@@ -75,11 +69,12 @@ def object_id_fallback_allowed_for_content_type(content_type) -> bool:
         return False
     # Do not classify a missing local model as an unregistered type.
     try:
-        if content_type.model_class() is None:
+        model_class = content_type.model_class()
+        if model_class is None:
             return False
     except LookupError:
         return False
-    return not has_ansible_id(content_type)
+    return not has_ansible_id(model_class)
 
 
 def resolve_object_identifier(content_type, object_id, object_ansible_id=None) -> str | None:
@@ -202,29 +197,6 @@ class GenericObject:
     def __hash__(self):
         return hash((self.content_type_id, self.pk))
 
-    @cached_property
-    def has_ansible_id(self) -> bool:
-        """Whether an assignment on this object's type is expected to carry an object_ansible_id.
-
-        This lives on GenericObject (not RemoteObject) because it applies equally to a local object
-        reference and a remote one. It caches the local Resource resolution expectation without
-        querying individual resources. A False result does not authorize primary-key fallback;
-        that is a separate policy, especially for remote types.
-        """
-        content_type = getattr(self, 'content_type', None)
-        if content_type is None:
-            ct_model = apps.get_model('dab_rbac', 'DABContentType')
-            try:
-                content_type = ct_model.objects.get(id=self.content_type_id)
-            except ct_model.DoesNotExist:
-                return False
-        return has_ansible_id(content_type)
-
-    @property
-    def object_ansible_id_expected(self) -> bool:
-        """Compatibility alias for has_ansible_id."""
-        return self.has_ansible_id
-
 
 class RemoteObject(GenericObject):
     """Placeholder for objects that live in another project."""
@@ -239,7 +211,7 @@ class RemoteObject(GenericObject):
         # the object from the owning service, is the only source of truth for it. Three states:
         #   a UUID    -- the known value, stored verbatim on the assignment's object_ansible_id
         #   None      -- a positive assertion that this object has no ansible_id
-        #   UNRESOLVED -- the default: not supplied; the type decides (see has_ansible_id)
+        #   UNRESOLVED -- the default: not supplied; remote UUIDs cannot be resolved locally
         self.ansible_id = str(ansible_id) if ansible_id not in (None, UNRESOLVED) else ansible_id
         if not hasattr(self, '_meta'):
             # If object is created without a type-specific subclass, do the best we can
@@ -308,7 +280,7 @@ def get_remote_base_class() -> Type[RemoteObject]:
 
 def get_resource_registry():
     """Resource registry is another DAB app, and this returns its registry."""
-    if 'ansible_base.resource_registry' not in settings.INSTALLED_APPS:
+    if not apps.is_installed('ansible_base.resource_registry'):
         return None
 
     # Extremely risky situation around circular imports

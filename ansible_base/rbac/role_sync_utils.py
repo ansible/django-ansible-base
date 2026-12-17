@@ -9,7 +9,7 @@ from django.core.exceptions import ValidationError
 from django.db.models import Q
 
 from ansible_base.lib.utils.apps import is_rbac_installed
-from ansible_base.rbac.remote import object_id_fallback_allowed_for_content_type, resolve_object_identifier
+from ansible_base.rbac.remote import has_ansible_id, resolve_object_identifier
 from ansible_base.resource_registry.models import Resource
 
 logger = logging.getLogger('ansible_base.rbac.role_sync_utils')
@@ -70,7 +70,7 @@ def get_content_object(role_definition, assignment_tuple: AssignmentTuple) -> An
     model = expected_ct.model_class()
     # The type selects the namespace. A failed UUID lookup must never select
     # an unrelated object whose local primary key happens to match the input.
-    if not object_id_fallback_allowed_for_content_type(expected_ct):
+    if has_ansible_id(model):
         obj = Resource.objects.get(
             ansible_id=identifier,
             content_type__app_label=expected_ct.app_label,

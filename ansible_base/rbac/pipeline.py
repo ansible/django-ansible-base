@@ -195,11 +195,11 @@ def _resolve_object_ansible_ids(assignments: Sequence[ResolvedAssignment]) -> li
     has_id_by_type: dict[int, bool] = {}
     for assignment in assignments:
         content_type = assignment.content_type
-        if content_type is None or assignment.object_ansible_id is not UNRESOLVED:
+        if content_type is None or assignment.object_ansible_id is not UNRESOLVED or content_type.is_remote:
             continue
         has_id = has_id_by_type.get(content_type.id)
         if has_id is None:
-            has_id = has_ansible_id(content_type)
+            has_id = has_ansible_id(content_type.model_class())
             has_id_by_type[content_type.id] = has_id
         if not has_id:
             continue

@@ -484,7 +484,7 @@ def test_registered_uuid_pk_is_not_a_resource_uuid(organization):
     rd = RoleDefinition.objects.create(name='Registered UUID role', content_type=DABContentType.objects.get_for_model(obj), managed=True)
     at = AssignmentTuple('unused', str(obj.pk), rd.name, 'user')
     # Model a registered type with a UUID primary key distinct from its Resource UUID.
-    with mock.patch('ansible_base.rbac.role_sync_utils.object_id_fallback_allowed_for_content_type', return_value=False):
+    with mock.patch('ansible_base.rbac.role_sync_utils.has_ansible_id', return_value=True):
         with pytest.raises(Resource.DoesNotExist):
             get_content_object(rd, at)
 
