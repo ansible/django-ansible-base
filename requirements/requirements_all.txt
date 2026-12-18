@@ -187,6 +187,8 @@ opentelemetry-util-http==0.62b0
     #   opentelemetry-instrumentation-wsgi
 packaging==26.1
     # via opentelemetry-instrumentation
+prometheus-client==0.25.0
+    # via -r requirements/requirements_prometheus.in
 protobuf==6.33.6
     # via
     #   googleapis-common-protos
