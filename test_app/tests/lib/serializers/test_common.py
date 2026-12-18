@@ -244,6 +244,44 @@ def test_user_serializer_blocks_password_change_for_externally_authenticated_use
     assert user.password == original_hash
 
 
+@pytest.mark.django_db
+def test_user_serializer_allows_unchanged_password_resubmission_for_externally_authenticated_user(user):
+    """A client that fetches an externally-authenticated user's representation
+    and PATCHes it back unmodified -- e.g. while editing an unrelated field,
+    since 'password' isn't write_only and so round-trips through GET/PATCH --
+    must not be blocked just because the account can't set a *new* password.
+    Nothing is actually changing, so can_user_change_password() must not even
+    be consulted (mirrors test_user_serializer_resubmitting_representation_does_not_rehash_password,
+    but for an account that would otherwise be denied a real password change)."""
+    original_hash = user.password
+    serializer = UserSerializer(user)
+    serialized = serializer.to_representation(user)
+
+    with mock.patch('ansible_base.authentication.utils.user.can_user_change_password', return_value=False) as mocked:
+        update_serializer = UserSerializer(user, data=serialized, partial=True, context={'request': _make_request()})
+        assert update_serializer.is_valid(raise_exception=True)
+        instance = update_serializer.save()
+        mocked.assert_not_called()
+
+    assert instance.password == original_hash
+
+
+@pytest.mark.django_db
+def test_user_serializer_allows_password_change_when_authentication_app_not_installed(user, settings):
+    """ansible_base.authentication is an optional DAB app (see the
+    installed-app guards in ansible_base/lib/utils/views/ansible_base.py for
+    the same pattern) -- a consumer that doesn't install it has no
+    external-identity concept to protect against, so validate_password must
+    not import from it or block on its absence."""
+    settings.INSTALLED_APPS = [app for app in settings.INSTALLED_APPS if app != 'ansible_base.authentication']
+
+    serializer = UserSerializer(user, data={'password': 'NewSecurePass1!'}, partial=True, context={'request': _make_request()})
+    assert serializer.is_valid(raise_exception=True)
+    instance = serializer.save()
+
+    assert instance.check_password('NewSecurePass1!')
+
+
 def test_validate_password_disable_short_circuits_before_external_auth_check():
     """A blank/whitespace password (disable login) must not even query
     can_user_change_password() -- _apply_password's own no-op branch already

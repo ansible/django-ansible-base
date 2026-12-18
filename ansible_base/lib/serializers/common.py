@@ -1,5 +1,6 @@
 import logging
 
+from django.conf import settings
 from django.db.models.fields import NOT_PROVIDED
 from django.utils.translation import gettext_lazy as _
 from rest_framework import serializers
@@ -169,20 +170,25 @@ class CommonUserSerializer(EmailAdminOnlyMixin, UsernameAdminOnlyMixin, CommonMo
         return value
 
     def validate_password(self, value):
-        # A blank/whitespace password (disable login) or a resubmitted masked
-        # placeholder are both no-ops handled by _apply_password() -- neither
-        # grants an externally-authenticated user a new working credential, so
-        # neither needs the can_user_change_password() check below.
+        # A blank/whitespace password (disable login), a resubmitted masked
+        # placeholder, or a resubmission of the currently-stored hash (e.g. a
+        # client PUTting back an unmodified representation while editing an
+        # unrelated field, since 'password' isn't write_only) are all no-ops
+        # handled by _apply_password() -- none of them grant an
+        # externally-authenticated user a new working credential, so none
+        # need the can_user_change_password() check below.
         if not value or not value.strip() or value == ENCRYPTED_STRING:
             return value
         # self.instance is None on create: a brand-new user has no AuthenticatorUser
         # rows yet, so can_user_change_password() would trivially return True anyway.
-        if self.instance is not None:
-            # Imported here, not at module level, to avoid a circular import between
-            # ansible_base.lib.serializers and ansible_base.authentication (see
-            # EmailAdminOnlyMixin.validate_email in mixins.py for the same pattern).
-            from ansible_base.authentication.utils.user import can_user_change_password
+        if self.instance is not None and value != self.instance.password:
+            # ansible_base.authentication is an optional DAB app (see the
+            # installed-app guards in ansible_base/lib/utils/views/ansible_base.py
+            # for the same pattern); a consumer that doesn't install it has no
+            # external-identity concept to protect against, so fail open.
+            if 'ansible_base.authentication' in settings.INSTALLED_APPS:
+                from ansible_base.authentication.utils.user import can_user_change_password
 
-            if not can_user_change_password(self.instance):
-                raise PermissionDenied(_("Password changes are not allowed for users authenticated through an external identity provider."))
+                if not can_user_change_password(self.instance):
+                    raise PermissionDenied(_("Password changes are not allowed for users authenticated through an external identity provider."))
         return value
