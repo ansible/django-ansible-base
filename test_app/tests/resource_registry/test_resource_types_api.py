@@ -1,7 +1,12 @@
 import csv
 from io import StringIO
 
+import pytest
+from rest_framework.request import Request
+from rest_framework.test import APIRequestFactory
+
 from ansible_base.lib.utils.response import get_relative_url
+from ansible_base.resource_registry.views import ResourcesPagination, ResourceTypeViewSet
 
 
 def test_resource_type_list(admin_api_client):
@@ -60,3 +65,33 @@ def test_resource_type_manifest_404(admin_api_client):
     assert response.status_code == 404
     # A 404 has no resources to count — it must not claim a (misleading) count of 0.
     assert "X-Resource-Count" not in response.headers
+
+
+@pytest.mark.filterwarnings("error::django.core.paginator.UnorderedObjectListWarning")
+def test_resource_type_list_pagination(admin_api_client):
+    """Paginating resource types across pages returns complete results without unordered queryset warnings."""
+    url = get_relative_url("resourcetype-list")
+    collected_names = []
+    next_url = f"{url}?page_size=2"
+    while next_url:
+        response = admin_api_client.get(next_url)
+        assert response.status_code == 200
+        collected_names.extend(item["name"] for item in response.data["results"])
+        next_url = response.data["next"]
+
+    assert len(collected_names) == len(set(collected_names))
+    assert "shared.user" in collected_names
+
+
+@pytest.mark.django_db
+@pytest.mark.filterwarnings("error::django.core.paginator.UnorderedObjectListWarning")
+def test_resource_type_queryset_ordered_for_pagination():
+    """Paginating ResourceTypeViewSet's queryset directly must not trigger UnorderedObjectListWarning."""
+    request = Request(APIRequestFactory().get("/"))
+    view = ResourceTypeViewSet()
+    view.request = request
+    view.format_kwarg = None
+    view.action = "list"
+
+    page = ResourcesPagination().paginate_queryset(view.get_queryset(), request, view=view)
+    assert len(page) > 0
