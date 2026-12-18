@@ -153,6 +153,24 @@ def test_ensure_temp_file_is_removed_on_init():
 
 
 @override_settings(CACHES=cache_settings)
+def test_initialization_succeeds_when_another_worker_removes_marker(tmp_path, monkeypatch):
+    temp_file = tmp_path / 'gw_primary_cache_failed'
+    temp_file.touch()
+    original_unlink = Path.unlink
+
+    def unlink_after_another_worker(path, *args, **kwargs):
+        original_unlink(path)
+        return original_unlink(path, *args, **kwargs)
+
+    with override_settings(ANSIBLE_BASE_FALLBACK_CACHE_FILE_PATH=tmp_path):
+        monkeypatch.setattr(Path, 'unlink', unlink_after_another_worker)
+        monkeypatch.setattr(DABCacheWithFallback, '_instance', None)
+        DABCacheWithFallback(None, {})
+
+    assert not temp_file.exists()
+
+
+@override_settings(CACHES=cache_settings)
 def test_ensure_initialization_wont_happen_twice():
     with mock.patch('ansible_base.lib.cache.fallback_cache.ThreadPoolExecutor') as tfe:
         # Remove singleton instance
