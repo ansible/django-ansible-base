@@ -748,7 +748,7 @@ def test_oauth_bearer_plugin_requires_token_and_database_instance(oauth_bearer_a
 def test_oauth_bearer_plugin_skips_jwks_for_tokens_owned_by_another_provider(oauth_bearer_authenticator, claims):
     """Routing claims reject foreign tokens before any JWKS lookup."""
     plugin = AuthenticatorPlugin(database_instance=oauth_bearer_authenticator)
-    token = jwt.encode(claims, "not-used", algorithm="HS256")
+    token = jwt.encode(claims, "not-used-secret-key-for-jwt-sha256-tests", algorithm="HS256")
 
     with patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client:
         assert plugin.authenticate(token=token) is None
@@ -988,9 +988,9 @@ def test_oauth_bearer_plugin_rejects_wrong_signing_key(oauth_bearer_authenticato
 @pytest.mark.django_db
 def test_oauth_bearer_plugin_rejects_unsupported_algorithm(oauth_bearer_authenticator):
     plugin = AuthenticatorPlugin(database_instance=oauth_bearer_authenticator)
-    token = jwt.encode(_claims(oauth_bearer_authenticator.configuration), "shared-secret", algorithm="HS256")
+    token = jwt.encode(_claims(oauth_bearer_authenticator.configuration), "shared-secret-key-for-jwt-sha256-tests", algorithm="HS256")
 
-    result, get_or_create = _authenticate_signed_token(plugin, token, "shared-secret")
+    result, get_or_create = _authenticate_signed_token(plugin, token, "shared-secret-key-for-jwt-sha256-tests")
 
     assert result is None
     get_or_create.assert_not_called()
@@ -1132,7 +1132,7 @@ def test_oauth_bearer_plugin_declines_malformed_tokens_without_logging_them(oaut
 )
 def test_oauth_bearer_plugin_declines_tokens_that_do_not_match_routing_claims(oauth_bearer_authenticator, claims):
     """Routing requires both a matching issuer and a matching audience before any key lookup."""
-    token = jwt.encode(claims, "routing-only", algorithm="HS256")
+    token = jwt.encode(claims, "routing-only-secret-key-for-jwt-sha256", algorithm="HS256")
     plugin = AuthenticatorPlugin(database_instance=oauth_bearer_authenticator)
 
     with patch("ansible_base.authentication.authenticator_plugins.jwks.CachedJWKClient") as jwk_client:
