@@ -1,6 +1,9 @@
+from unittest import mock
+
 import pytest
 from crum import impersonate
 from django.test import RequestFactory, override_settings
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.serializers import ValidationError
 
 from ansible_base.authentication.models import AuthenticatorMap
@@ -217,6 +220,75 @@ def test_user_serializer_hashes_password_on_update(user):
     instance = serializer.save()
     assert instance.password != 'NewSecurePass1!'
     assert instance.password != original_hash
+    assert instance.check_password('NewSecurePass1!')
+
+
+@pytest.mark.django_db
+def test_user_serializer_blocks_password_change_for_externally_authenticated_user(user):
+    """A user whose account has no 'local' authenticator link at all (pure
+    SSO/LDAP identity) must not be able to mint a working local password for
+    themselves -- that would create a persistent login path the external
+    identity provider has no visibility into or ability to revoke.
+
+    validate_password raises PermissionDenied (matching validate_is_superuser's
+    existing convention in this class), so it surfaces during is_valid() itself,
+    not save() -- same place DRF surfaces any field-level validate_<field> error."""
+    original_hash = user.password
+
+    with mock.patch('ansible_base.authentication.utils.user.can_user_change_password', return_value=False):
+        serializer = UserSerializer(user, data={'password': 'NewSecurePass1!'}, partial=True, context={'request': _make_request()})
+        with pytest.raises(PermissionDenied):
+            serializer.is_valid(raise_exception=True)
+
+    user.refresh_from_db()
+    assert user.password == original_hash
+
+
+def test_validate_password_disable_short_circuits_before_external_auth_check():
+    """A blank/whitespace password (disable login) must not even query
+    can_user_change_password() -- _apply_password's own no-op branch already
+    covers the full disable behavior regardless of authentication type (see
+    test_user_serializer_blank_password_update_disables_login), so this is a
+    pure no-op for every account type."""
+    serializer = UserSerializer()
+    with mock.patch('ansible_base.authentication.utils.user.can_user_change_password', return_value=False) as mocked:
+        assert serializer.validate_password('') == ''
+        assert serializer.validate_password('   ') == '   '
+        mocked.assert_not_called()
+
+
+def test_validate_password_masked_placeholder_short_circuits_before_external_auth_check():
+    """Resubmitting the masked placeholder must not even query
+    can_user_change_password() -- it's never an attempted real password
+    change, regardless of authentication type."""
+    serializer = UserSerializer()
+    with mock.patch('ansible_base.authentication.utils.user.can_user_change_password', return_value=False) as mocked:
+        assert serializer.validate_password(ENCRYPTED_STRING) == ENCRYPTED_STRING
+        mocked.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_user_serializer_hashes_password_on_update_for_externally_authenticated_user_allowed_local(user):
+    """The legitimate hybrid case: an account that has a 'local' authenticator
+    link in addition to (or instead of) any external ones is still allowed to
+    set a real password -- can_user_change_password() returning True must not
+    be second-guessed by validate_password."""
+    with mock.patch('ansible_base.authentication.utils.user.can_user_change_password', return_value=True):
+        serializer = UserSerializer(user, data={'password': 'NewSecurePass1!'}, partial=True, context={'request': _make_request()})
+        assert serializer.is_valid(raise_exception=True)
+        instance = serializer.save()
+
+    assert instance.check_password('NewSecurePass1!')
+
+
+@pytest.mark.django_db
+def test_user_serializer_hashes_password_on_create_for_new_user_with_no_authenticator_links():
+    """A brand-new user has no AuthenticatorUser rows yet, so
+    can_user_change_password() trivially allows setting an initial password
+    regardless of what authenticators exist in the system."""
+    serializer = UserSerializer(data={'username': 'brandnewbie', 'password': 'NewSecurePass1!'}, context={'request': _make_request()})
+    assert serializer.is_valid(raise_exception=True)
+    instance = serializer.save()
     assert instance.check_password('NewSecurePass1!')
 
 
