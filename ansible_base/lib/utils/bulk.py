@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import logging
 from collections import defaultdict, deque
 from collections.abc import Iterable, Iterator, Sequence
-from typing import Any, TypeVar
+from typing import Any
 
 from django.db import NotSupportedError, connections, router, transaction
 from django.db.models import Field, Model
@@ -16,39 +15,33 @@ from django.db.models.sql import InsertQuery
 
 from ansible_base.lib.mssql.bulk import MSSQLSafeQuerySet
 
-ModelT = TypeVar('ModelT', bound=Model)
-
-logger = logging.getLogger(__name__)
-
 
 def _check_backend(connection: Any) -> None:
-    """Validate the backend supports ignoring-insert RETURNING, and warn on OR IGNORE engines.
+    """Validate the backend can run an ignoring insert that skips only uniqueness conflicts.
 
-    SQL Server uses the DAB adapter; every other backend must support both conflict ignoring
-    and bulk RETURNING, or the operation cannot run.
+    SQL Server uses the DAB adapter (MSSQLSafeQuerySet). Every other backend must support both
+    conflict ignoring and bulk RETURNING.
 
-    Separately, Django's own sqlite3 engine compiles ignoring to INSERT OR IGNORE, which also
-    skips NOT NULL and CHECK violations, so rows rejected as invalid are reported as conflicts;
-    the ansible_base.backends.sqlite3 engine skips only uniqueness conflicts, as PostgreSQL does.
-    Warn once per connection in that case. The "already warned" flag lives on the connection
-    rather than in module state: it is only ever set when the problematic engine is actually
-    detected, so healthy connections (PostgreSQL, SQL Server, the DAB sqlite backend) never carry
-    it, and it clears with the connection's lifecycle.
+    Django's own sqlite3 engine compiles ignoring to INSERT OR IGNORE, which also skips NOT NULL
+    and CHECK violations, so it cannot honor this utility's contract that only uniqueness conflicts
+    are skipped. SQLite is a test/dev-only backend here, so this is raised rather than warned: a
+    misconfigured test fails immediately instead of silently diverging from production. Callers on
+    SQLite must use the ansible_base.backends.sqlite3 engine (ON CONFLICT DO NOTHING, matching
+    PostgreSQL).
     """
-    if connection.vendor != 'microsoft' and (not connection.features.supports_ignore_conflicts or not connection.features.can_return_rows_from_bulk_insert):
-        raise NotSupportedError('This backend cannot return rows from inserts ignoring conflicts.')
-    if getattr(connection, '_dab_warned_insert_or_ignore', False):
+    if connection.vendor == 'microsoft':
         return
+    if not connection.features.supports_ignore_conflicts or not connection.features.can_return_rows_from_bulk_insert:
+        raise NotSupportedError('This backend cannot return rows from inserts ignoring conflicts.')
     if 'OR IGNORE' in connection.ops.insert_statement(on_conflict=OnConflict.IGNORE):
-        connection._dab_warned_insert_or_ignore = True
-        logger.warning(
-            'Database %r ignores conflicts with INSERT OR IGNORE, which also skips NOT NULL and CHECK violations; '
-            'bulk_create_ignoring_conflicts will report those rows as conflicts. On SQLite, use the ansible_base.backends.sqlite3 engine.',
-            connection.alias,
+        raise NotSupportedError(
+            'This backend ignores conflicts with INSERT OR IGNORE, which also skips NOT NULL and CHECK '
+            'violations, so bulk_create_ignoring_conflicts cannot guarantee that only uniqueness conflicts '
+            'are skipped. On SQLite, use the ansible_base.backends.sqlite3 engine.'
         )
 
 
-def _validate_insert(model: type[ModelT], objs: list[ModelT], identity_fields: Sequence[str]) -> list[Field]:
+def _validate_insert(model: type[Model], objs: list[Model], identity_fields: Sequence[str]) -> list[Field]:
     """Validate supported objects and resolve identity names to model fields."""
     opts = model._meta
     for parent in opts.get_parent_list():
@@ -76,7 +69,7 @@ def _validate_insert(model: type[ModelT], objs: list[ModelT], identity_fields: S
     return identity
 
 
-def _match_returned_rows(objs: list[ModelT], rows: Iterable[Sequence[Any]], identity: Sequence[Field]) -> Iterator[tuple[ModelT, Any, Sequence[Any]]]:
+def _match_returned_rows(objs: list[Model], rows: Iterable[Sequence[Any]], identity: Sequence[Field]) -> Iterator[tuple[Model, Any, Sequence[Any]]]:
     """Match returned rows to input objects, consuming each row once.
 
     Rows are (pk, *identity values, *database-computed values); yields (obj, pk, computed values).
@@ -98,7 +91,7 @@ def _match_returned_rows(objs: list[ModelT], rows: Iterable[Sequence[Any]], iden
         raise ValueError('Returned rows could not be matched to input identities.')
 
 
-def _insert_mssql(model: type[ModelT], objs: list[ModelT], *, using: str, batch_size: int | None) -> list[ModelT]:
+def _insert_mssql(model: type[Model], objs: list[Model], *, using: str, batch_size: int | None) -> list[Model]:
     """Use the SQL Server adapter, restoring object state if any batch fails."""
     # The adapter mutates instances before all rows have succeeded.
     states = [(obj, obj.pk, obj._state.adding, obj._state.db) for obj in objs]
@@ -111,7 +104,7 @@ def _insert_mssql(model: type[ModelT], objs: list[ModelT], *, using: str, batch_
         raise
 
 
-def _insert_batch(model: type[ModelT], objs: list[ModelT], fields: list[Field], returning_fields: list[Field], using: str) -> list[Sequence[Any]]:
+def _insert_batch(model: type[Model], objs: list[Model], fields: list[Field], returning_fields: list[Field], using: str) -> list[Sequence[Any]]:
     """Use Django's insert compiler, fetching zero or more rows before conversion."""
     query = InsertQuery(model, on_conflict=OnConflict.IGNORE)
     query.insert_values(fields, objs, raw=False)
@@ -128,7 +121,7 @@ def _insert_batch(model: type[ModelT], objs: list[ModelT], fields: list[Field], 
     return list(compiler.apply_converters(rows, compiler.get_converters(cols)))
 
 
-def _insert_returning(model: type[ModelT], objs: list[ModelT], identity: Sequence[Field], *, using: str, batch_size: int | None) -> list[ModelT]:
+def _insert_returning(model: type[Model], objs: list[Model], identity: Sequence[Field], *, using: str, batch_size: int | None) -> list[Model]:
     """Insert all batches atomically, then populate successful objects' state."""
     opts = model._meta
     fields = [f for f in opts.concrete_fields if not f.generated and f is not opts.pk]
@@ -157,13 +150,13 @@ def _insert_returning(model: type[ModelT], objs: list[ModelT], identity: Sequenc
 
 
 def bulk_create_ignoring_conflicts(
-    model: type[ModelT],
-    objs: Iterable[ModelT],
+    model: type[Model],
+    objs: Iterable[Model],
     *,
     identity_fields: Sequence[str],
     using: str | None = None,
     batch_size: int | None = None,
-) -> list[ModelT]:
+) -> list[Model]:
     """Insert objects without signals, returning only newly inserted objects in input order.
 
     Unlike bulk_create(ignore_conflicts=True), populate generated primary keys and
@@ -177,8 +170,8 @@ def bulk_create_ignoring_conflicts(
     Supports PostgreSQL, SQL Server, and SQLite with RETURNING. Only uniqueness
     conflicts are skipped; NOT NULL, CHECK, and other integrity errors raise. On SQLite
     this requires the ansible_base.backends.sqlite3 engine: Django's own sqlite3 engine
-    uses INSERT OR IGNORE, which also skips those errors and reports the rows as
-    conflicts, and a warning is logged once per database alias. Multi-table inheritance and preassigned primary keys are not supported.
+    uses INSERT OR IGNORE, which also skips those errors, so this utility rejects it with
+    NotSupportedError. Multi-table inheritance and preassigned primary keys are not supported.
     All batches form one transaction; exceptions leave primary keys and Django state unchanged.
     An enclosing transaction's later rollback remains the caller's responsibility.
     """
