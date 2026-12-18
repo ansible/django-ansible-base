@@ -1,6 +1,7 @@
 import logging
 
-from django.conf import settings
+from django.apps import apps
+from django.contrib.auth.hashers import identify_hasher
 from django.db.models.fields import NOT_PROVIDED
 from django.utils.translation import gettext_lazy as _
 from rest_framework import serializers
@@ -152,9 +153,22 @@ class CommonUserSerializer(EmailAdminOnlyMixin, UsernameAdminOnlyMixin, CommonMo
         # If the submitted value matches the current hash, it's an unmodified
         # resubmission (e.g. a client fetching and PUTting back the full object)
         # rather than a real password change -- hashing it again would corrupt login.
-        if password != instance.password:
-            instance.set_password(password)
-            instance.save(update_fields=['password'])
+        if password == instance.password:
+            return
+        # A value that matches a recognized encoded-hash format (per the configured
+        # PASSWORD_HASHERS) but isn't the current hash is a stale or foreign hash --
+        # e.g. a client resubmitting a representation cached from before the password
+        # was last changed elsewhere -- not a real chosen password. Hashing it as
+        # literal plaintext would silently replace the account's password with the
+        # hash string itself. Reject it instead of storing it.
+        try:
+            identify_hasher(password)
+        except ValueError:
+            pass
+        else:
+            raise ValidationError(_('Password does not appear to be a valid plaintext password.'))
+        instance.set_password(password)
+        instance.save(update_fields=['password'])
 
     def validate(self, data):
         if models.get_system_user() is None:
@@ -186,7 +200,13 @@ class CommonUserSerializer(EmailAdminOnlyMixin, UsernameAdminOnlyMixin, CommonMo
             # installed-app guards in ansible_base/lib/utils/views/ansible_base.py
             # for the same pattern); a consumer that doesn't install it has no
             # external-identity concept to protect against, so fail open.
-            if 'ansible_base.authentication' in settings.INSTALLED_APPS:
+            # apps.is_installed() (not a literal INSTALLED_APPS string check) is used
+            # here specifically because this guards a security control: a consumer
+            # that lists the app via its full AppConfig path (a valid Django form
+            # settings_logic.py's own checks don't need to worry about, since those
+            # only skip an optimization on a false negative, not a security check)
+            # would otherwise silently fail open and lose this protection.
+            if apps.is_installed('ansible_base.authentication'):
                 from ansible_base.authentication.utils.user import can_user_change_password
 
                 if not can_user_change_password(self.instance):

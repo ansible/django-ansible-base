@@ -267,17 +267,26 @@ def test_user_serializer_allows_unchanged_password_resubmission_for_externally_a
 
 
 @pytest.mark.django_db
-def test_user_serializer_allows_password_change_when_authentication_app_not_installed(user, settings):
+def test_user_serializer_allows_password_change_when_authentication_app_not_installed(user):
     """ansible_base.authentication is an optional DAB app (see the
     installed-app guards in ansible_base/lib/utils/views/ansible_base.py for
     the same pattern) -- a consumer that doesn't install it has no
     external-identity concept to protect against, so validate_password must
-    not import from it or block on its absence."""
-    settings.INSTALLED_APPS = [app for app in settings.INSTALLED_APPS if app != 'ansible_base.authentication']
+    not import from it or block on its absence.
 
-    serializer = UserSerializer(user, data={'password': 'NewSecurePass1!'}, partial=True, context={'request': _make_request()})
-    assert serializer.is_valid(raise_exception=True)
-    instance = serializer.save()
+    apps.is_installed() (not a literal INSTALLED_APPS string match) is what
+    validate_password calls, specifically so a consumer listing the app via
+    its full AppConfig dotted path (a valid Django form) is still detected --
+    a literal string check would miss that form and silently fail open on a
+    security control. The Django app registry is built once at startup and
+    doesn't react to mutating settings.INSTALLED_APPS at runtime, so
+    apps.is_installed() itself is mocked directly here to simulate either
+    "not installed" case.
+    """
+    with mock.patch('django.apps.apps.is_installed', return_value=False):
+        serializer = UserSerializer(user, data={'password': 'NewSecurePass1!'}, partial=True, context={'request': _make_request()})
+        assert serializer.is_valid(raise_exception=True)
+        instance = serializer.save()
 
     assert instance.check_password('NewSecurePass1!')
 
@@ -389,6 +398,29 @@ def test_user_serializer_resubmitting_masked_placeholder_does_not_rehash_passwor
     assert instance.password == original_hash
     assert instance.check_password('password')
     assert not instance.check_password(ENCRYPTED_STRING)
+
+
+@pytest.mark.django_db
+def test_user_serializer_rejects_stale_password_hash_instead_of_hashing_it_as_plaintext(user):
+    """A submitted value that matches a recognized encoded-hash format (per
+    the configured PASSWORD_HASHERS) but isn't the current hash is a stale or
+    foreign hash -- e.g. a client resubmitting a representation cached from
+    before the password was last changed elsewhere -- not a real chosen
+    password. It must be rejected rather than silently hashed as literal
+    plaintext, which would replace the account's real password with the hash
+    string itself and lock the user out."""
+    from django.contrib.auth.hashers import make_password
+
+    original_hash = user.password
+    stale_hash = make_password('SomeOtherPasswordEntirely1!')
+    assert stale_hash != original_hash
+
+    serializer = UserSerializer()
+    with pytest.raises(ValidationError):
+        serializer.update(user, {'password': stale_hash})
+
+    user.refresh_from_db()
+    assert user.password == original_hash
 
 
 @pytest.mark.django_db
