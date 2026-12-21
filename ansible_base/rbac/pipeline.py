@@ -281,7 +281,10 @@ def _audit_log_created(created_assignments: list[AssignmentBase]) -> None:
 
 def _insert_new(assignments: list[AssignmentBase], actor_id_field: str, model: type[AssignmentBase]) -> list[AssignmentBase]:
     """Insert assignments and preserve caller instances for audit and signal consumers."""
-    return bulk_create_ignoring_conflicts(model, assignments, identity_fields=[actor_id_field, 'role_definition', 'object_role'])
+    # bulk_create_ignoring_conflicts is typed with plain Model (it deliberately avoids generics),
+    # but it returns a subset of the AssignmentBase instances passed in, so narrowing is sound.
+    created = bulk_create_ignoring_conflicts(model, assignments, identity_fields=[actor_id_field, 'role_definition', 'object_role'])
+    return cast('list[AssignmentBase]', created)
 
 
 def _fire_post_save(created_assignments: list[AssignmentBase]) -> None:
