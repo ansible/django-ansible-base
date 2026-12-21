@@ -644,8 +644,8 @@ def test_assignment_annotation_does_not_join_dab_content_type_id_to_resource_con
     dab_content_type = DABContentType.objects.create(
         id=wrong_resource_type.pk,
         service='aap',
-        app_label='test_app',
-        model='organization',
+        app_label='contenttypes',
+        model='contenttype',
         pk_field_type='integer',
     )
     role_definition = RoleDefinition.objects.create(name=f'wrong-content-type-{uuid.uuid4().hex}', content_type=dab_content_type)
