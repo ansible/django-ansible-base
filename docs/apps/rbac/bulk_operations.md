@@ -102,11 +102,6 @@ recomputation (ancestor roles, `provides_teams`, descendent roles).
 #### Constraints
 
 - Idempotent — calling with the same triples twice will not duplicate assignments.
-- `recompute=False` defers the recomputation pass to the caller. Pass a set as
-  `affected_role_ids`; each call expands it with the direct, descendant, and
-  team-ancestor roles that the default pass would rebuild. After all writes,
-  run `compute_team_member_roles()` and then
-  `recompute_role_evaluations(ObjectRole.objects.filter(pk__in=affected_role_ids))`.
 
 ### `bulk_remove_permissions` — permission removal
 
@@ -199,11 +194,6 @@ Deletion is destructive, so those two moments are in conflict: the rows (and
 their content objects) are only readable *before* the delete, while fresh
 evaluations only exist *after* recompute. `pre_delete` deliberately chooses the
 data-rich moment.
-
-`give_assignments(..., recompute=False)` is the explicit exception: it defers
-recomputation to the caller, but still emits `dab_rbac_assignments_created`
-immediately after the assignment rows are written. A handler must not query
-effective permissions until the caller completes the final rebuild.
 
 If a consumer ever needs the post-removal *settled* state (fresh
 `RoleEvaluation` after recompute), the reserved extension point is a new,
