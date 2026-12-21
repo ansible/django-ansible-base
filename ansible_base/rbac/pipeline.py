@@ -429,17 +429,15 @@ def _check_defer_guard() -> None:
         )
 
 
-def _recompute_after_give(
+def _collect_recompute_targets_after_give(
     lookup: ObjectRoleLookup,
     assignments: list[AssignmentBase],
-    prefetch_evaluations: bool = False,
-) -> None:
-    """Run recomputation pass after bulk permission assignment.
+) -> tuple[set[ObjectRole], set[int]]:
+    """Collect object roles and team IDs needed by a give recompute.
 
     Global team assignments (object_role is None) do not populate RoleEvaluation, so they are
     excluded from team ancestor expansion.
     """
-    _check_defer_guard()
     recompute_team_ids = _collect_recompute_team_ids(lookup.values())
     object_roles_to_update: set[ObjectRole] = set(lookup.values())
 
@@ -449,6 +447,22 @@ def _recompute_after_give(
         for obj_role in direct_roles:
             object_roles_to_update.update(obj_role.descendent_roles())
         object_roles_to_update.update(bulk_ancestor_roles({team.pk for team in unique_teams}))
+
+    return object_roles_to_update, recompute_team_ids
+
+
+def _recompute_after_give(
+    lookup: ObjectRoleLookup,
+    assignments: list[AssignmentBase],
+    prefetch_evaluations: bool = False,
+    affected_role_ids: set[int] | None = None,
+) -> None:
+    """Run recomputation pass after bulk permission assignment."""
+    _check_defer_guard()
+    object_roles_to_update, recompute_team_ids = _collect_recompute_targets_after_give(lookup, assignments)
+
+    if affected_role_ids is not None:
+        affected_role_ids.update(obj_role.pk for obj_role in object_roles_to_update if obj_role.pk is not None)
 
     if recompute_team_ids:
         compute_team_member_roles(team_ids=recompute_team_ids)
@@ -604,6 +618,7 @@ def give_assignments(
     team_resolved: Sequence[ResolvedAssignment] = (),
     content_objects: dict[tuple[int, str], ContentObject] | None = None,
     recompute: bool = True,
+    affected_role_ids: set[int] | None = None,
 ) -> list[AssignmentBase]:
     """Assign roles from already-resolved assignments (skips validation).
 
@@ -625,11 +640,13 @@ def give_assignments(
     ``recompute`` controls the RBAC recomputation pass that runs after the
     write. Callers that spread assignments across many calls and want a single
     recomputation pass at the end (e.g. a migration importing thousands of
-    assignments) may pass ``recompute=False``; they are then responsible for
-    running ``compute_team_member_roles`` and ``recompute_role_evaluations``
-    over the affected roles once all writes are done. Until they do,
-    permission evaluation data (``RoleEvaluation`` rows, ``has_obj_perm``) is
-    stale for the newly created assignments.
+    assignments) may pass ``recompute=False`` and provide
+    ``affected_role_ids``. The pipeline expands that set to include descendant
+    roles and, for team assignments, roles that provide membership in the
+    assigned teams. Callers must run ``compute_team_member_roles`` and then
+    ``recompute_role_evaluations`` over the accumulated IDs once all writes
+    are done. Until they do, permission evaluation data (``RoleEvaluation``
+    rows, ``has_obj_perm``) is stale for the newly created assignments.
 
     The ``defer_rbac_computations`` guard applies regardless of ``recompute``:
     assignment writes inside that context are rejected once resource changes
@@ -651,7 +668,10 @@ def give_assignments(
     _clear_singleton_caches(created_assignments)
 
     if recompute:
-        _recompute_after_give(lookup, created_assignments)
+        _recompute_after_give(lookup, created_assignments, affected_role_ids=affected_role_ids)
+    elif affected_role_ids is not None:
+        object_roles_to_update, _ = _collect_recompute_targets_after_give(lookup, created_assignments)
+        affected_role_ids.update(obj_role.pk for obj_role in object_roles_to_update if obj_role.pk is not None)
 
     if created_assignments:
         dab_rbac_assignments_created.send(
@@ -667,6 +687,7 @@ def bulk_give_permissions(
     user_permissions: Sequence[PermissionTriple] = (),
     team_permissions: Sequence[PermissionTriple] = (),
     recompute: bool = True,
+    affected_role_ids: set[int] | None = None,
 ) -> list[AssignmentBase]:
     """Convenience API: validates triples, resolves, and delegates to give_assignments.
 
@@ -678,12 +699,19 @@ def bulk_give_permissions(
 
     Returns only the newly-created assignments (see give_assignments for why).
     ``recompute`` is passed through to :func:`give_assignments`.
+    ``affected_role_ids`` is passed through to :func:`give_assignments`.
     """
     if not user_permissions and not team_permissions:
         return []
 
     user_resolved, team_resolved, content_objects = _resolve_assignments(user_permissions, team_permissions)
-    return give_assignments(user_resolved, team_resolved, content_objects=content_objects, recompute=recompute)
+    return give_assignments(
+        user_resolved,
+        team_resolved,
+        content_objects=content_objects,
+        recompute=recompute,
+        affected_role_ids=affected_role_ids,
+    )
 
 
 def bulk_remove_permissions(

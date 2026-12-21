@@ -9,6 +9,8 @@ These tests pin the preload so the regression fails loudly instead of only
 slowing down.
 """
 
+import re
+
 import pytest
 from django.contrib.auth import get_user_model
 from django.db import connection
@@ -23,7 +25,8 @@ from test_app.models import Team
 def _actor_queries(captured, model):
     """Return captured queries that read the given model's table directly."""
     table = model._meta.db_table
-    return [q['sql'] for q in captured if f'FROM "{table}"' in q['sql']]
+    table_pattern = re.compile(rf'FROM\s+["`\[]?{re.escape(table)}["`\]]?', re.IGNORECASE)
+    return [q['sql'] for q in captured if table_pattern.search(q['sql'])]
 
 
 @pytest.mark.django_db
@@ -93,4 +96,4 @@ def test_team_actor_queries_flat_across_batch_size(organization, org_inv_rd):
         counts[batch_size] = len(_actor_queries(ctx.captured_queries, Team))
 
     delta = counts[8] - counts[1]
-    assert delta <= 1, f'team table reads grew with batch size ({counts}), a per-assignment actor lookup ' 'is back in the bulk create or recompute path'
+    assert delta <= 1, f'team table reads grew with batch size ({counts}), a per-assignment actor lookup is back in the bulk create or recompute path'

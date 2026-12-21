@@ -7,7 +7,7 @@ from django.test.utils import override_settings
 from rest_framework.exceptions import ValidationError
 
 from ansible_base.activitystream.models import Entry
-from ansible_base.rbac.caching import compute_team_member_roles
+from ansible_base.rbac.caching import compute_team_member_roles, recompute_role_evaluations
 from ansible_base.rbac.models import ObjectRole, RoleDefinition, RoleEvaluation, RoleTeamAssignment, RoleUserAssignment
 from ansible_base.rbac.permission_registry import permission_registry
 from ansible_base.rbac.pipeline import _audit_log_created, bulk_give_permissions, bulk_remove_permissions
@@ -612,8 +612,6 @@ class TestBulkGivePermissions:
         compute_team_member_roles and recompute_role_evaluations once at the
         end instead; until then evaluation data is stale for the new rows.
         """
-        from ansible_base.rbac.caching import recompute_role_evaluations
-
         with patch('ansible_base.rbac.pipeline._recompute_after_give') as mock_recompute:
             assignments = bulk_give_permissions(user_permissions=[(org_inv_rd, rando, organization)], recompute=False)
         mock_recompute.assert_not_called()
@@ -623,6 +621,29 @@ class TestBulkGivePermissions:
         compute_team_member_roles()
         recompute_role_evaluations([assignment.object_role for assignment in assignments])
         assert rando.has_obj_perm(organization, 'view')
+
+    def test_recompute_false_accumulates_team_ancestor_roles(self, organization, team, inv_rd):
+        """Deferred team assignments retain the ancestor roles they must rebuild."""
+        user = User.objects.create(username='deferred-team-user')
+        member_rd = RoleDefinition.objects.managed.team_member
+        member_rd.give_permission(user, team)
+        inventory = Inventory.objects.create(name='deferred-team-inv', organization=organization)
+        affected_role_ids = set()
+
+        assignments = bulk_give_permissions(
+            team_permissions=[(inv_rd, team, inventory)],
+            recompute=False,
+            affected_role_ids=affected_role_ids,
+        )
+        direct_role_ids = {assignment.object_role_id for assignment in assignments}
+        member_role_id = ObjectRole.objects.get(role_definition=member_rd, object_id=team.pk).pk
+
+        assert member_role_id in affected_role_ids
+        assert affected_role_ids != direct_role_ids
+
+        compute_team_member_roles()
+        recompute_role_evaluations(ObjectRole.objects.filter(pk__in=affected_role_ids))
+        assert user.has_obj_perm(inventory, 'change')
 
     def test_return_no_cross_product(self, organization, inv_rd):
         """Return value must contain only the requested assignments, not cross-product extras."""
