@@ -170,13 +170,14 @@ def maybe_reverse_sync_unassignment(role_definition, actor, content_object):
     # Remote objects are announced by object_id and are not subject to the shared
     # model check; only local content objects can be opted out of the sync.
     if content_object is not None:
-        from ansible_base.rbac.remote import RemoteObject
+        from ansible_base.rbac.remote import GenericObject, RemoteObject
 
-        if not isinstance(content_object, RemoteObject) and _should_skip_model_sync(type(content_object)):
+        model = content_object.content_type.model_class() if isinstance(content_object, GenericObject) else type(content_object)
+        if not isinstance(content_object, RemoteObject) and _should_skip_model_sync(model):
             logger.info(
                 'Skipping reverse sync unassignment of %s because %s is not a shared resource type',
                 role_definition,
-                type(content_object)._meta.label,
+                model._meta.label,
             )
             return
 

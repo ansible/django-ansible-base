@@ -8,7 +8,7 @@ from rest_framework import serializers
 from ..api.fields import ActorAnsibleIdField
 from ..models import DABContentType, DABPermission, RoleDefinition, RoleTeamAssignment, RoleUserAssignment
 from ..policies import check_content_obj_permission
-from ..remote import RemoteObject
+from ..remote import GenericObject
 
 
 class ObjectAnsibleIdField(serializers.Field):
@@ -45,7 +45,11 @@ def resolve_assignment_object(role_definition, data):
         from ansible_base.resource_registry.models import Resource
 
         try:
-            object_id = Resource.objects.get(ansible_id=ansible_id).object_id
+            object_id = Resource.objects.get(
+                ansible_id=ansible_id,
+                content_type__app_label=ct.app_label,
+                content_type__model=ct.model,
+            ).object_id
         except Resource.DoesNotExist:
             raise serializers.ValidationError({'object_ansible_id': 'Resource with this ansible_id does not exist.'})
     try:
@@ -53,10 +57,9 @@ def resolve_assignment_object(role_definition, data):
             try:
                 return model.objects.get(pk=object_id)
             except model.DoesNotExist:
-                # Preserve the existing missing-local-object placeholder behavior.
-                # Stricter local target validation belongs in a separate change.
+                # A missing row remains a local reference, not a remote type.
                 pass
-        reference_class = model if is_remote else RemoteObject
+        reference_class = model if is_remote else GenericObject
         return reference_class(
             content_type=ct,
             object_id=object_id,

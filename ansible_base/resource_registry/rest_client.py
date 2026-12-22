@@ -6,7 +6,7 @@ from django.apps import apps
 
 from ansible_base.lib.utils.apps import is_rbac_installed
 from ansible_base.lib.utils.models import get_system_user
-from ansible_base.rbac.remote import RemoteObject, has_ansible_id, resolve_object_identifier
+from ansible_base.rbac.remote import GenericObject, has_ansible_id, resolve_object_identifier
 from ansible_base.resource_registry.models import Resource, service_id
 from ansible_base.resource_registry.resource_server import get_resource_server_config
 from ansible_base.resource_registry.service_client import BaseServiceClient
@@ -204,7 +204,7 @@ class ResourceAPIClient(BaseServiceClient):
         ct_cls = apps.get_model('dab_rbac', 'DABContentType')
         content_type = ct_cls.objects.get_for_model(content_object)
         ansible_id = None
-        if isinstance(content_object, RemoteObject):
+        if isinstance(content_object, GenericObject):
             ansible_id = content_object.ansible_id
         elif has_ansible_id(type(content_object)):
             ansible_id = Resource.get_resource_for_object(content_object).ansible_id

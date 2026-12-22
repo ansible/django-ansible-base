@@ -24,7 +24,7 @@ from ansible_base.rbac.evaluations import bound_singleton_permissions
 from ansible_base.rbac.models.content_type import DABContentType
 from ansible_base.rbac.models.role import AssignmentBase, ObjectRole, RoleDefinition, RoleTeamAssignment, RoleUserAssignment
 from ansible_base.rbac.permission_registry import permission_registry
-from ansible_base.rbac.remote import RemoteObject, has_ansible_id
+from ansible_base.rbac.remote import GenericObject, has_ansible_id
 from ansible_base.rbac.resource_queries import resolve_resource_ids
 from ansible_base.rbac.triggers import dab_rbac_assignments_created, dab_rbac_assignments_pre_delete
 from ansible_base.rbac.validators import validate_assignment, validate_assignment_actor, validate_global_assignment, validate_team_assignment_enabled
@@ -63,30 +63,30 @@ class ResolvedAssignment:
         return hash(self._key())
 
 
-ContentObject = Union[models.Model, RemoteObject]
+ContentObject = Union[models.Model, GenericObject]
 PermissionTriple = tuple[RoleDefinition, models.Model, Union[ContentObject, None]]
 ObjectRoleLookup = dict[tuple[int, str], ObjectRole]
 
 
 def _resolve_content_object(
-    obj: models.Model | RemoteObject | None,
+    obj: ContentObject | None,
     resource_ids: dict[tuple[str, str, str], str],
 ) -> tuple[DABContentType | None, str | None, str, str | None]:
     """Resolve content_type, object_id, parent_reference, and object_ansible_id from a content object.
 
     For None (a global/singleton assignment): returns (None, None, '', None) -- there is no
     content object, so there is no ObjectRole and nothing to recompute.
-    For RemoteObject: uses its own attributes directly, including the caller-supplied ansible_id
-    (the object lives in another service, so its UUID cannot be resolved locally).
+    For GenericObject (including RemoteObject): uses the reference's stored identity directly,
+    without requiring a model instance or looking up a replacement UUID.
     For local Django models: reads the UUID from the completed batch lookup and the parent
     reference from the registered parent FK. No input object is enriched or mutated.
     """
     if obj is None:
         return None, None, '', None
-    if isinstance(obj, RemoteObject):
+    if isinstance(obj, GenericObject):
         return (
             cast(DABContentType, obj.content_type),
-            str(obj.object_id),
+            str(obj.object_id) if obj.content_type.is_remote else str(obj._meta.pk.get_db_prep_value(obj.pk, connection)),
             str(obj.parent_reference) if obj.parent_reference else '',
             obj.ansible_id,
         )
@@ -175,7 +175,7 @@ def _local_object_ansible_ids(objects: Iterable[ContentObject | None]) -> dict[t
     services_by_type: dict[tuple[str, str], set[str]] = {}
     registered: dict[type, bool] = {}
     for obj in objects:
-        if obj is None or isinstance(obj, RemoteObject):
+        if obj is None or isinstance(obj, GenericObject):
             continue
         model = type(obj)
         if model not in registered:

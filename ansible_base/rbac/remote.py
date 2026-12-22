@@ -155,8 +155,9 @@ class StandinMeta:
 class GenericObject:
     """A reference to one object by its content type and primary key, without loading the object.
 
-    object_id must be the model's own primary key type (int or UUID), as given by instance.pk,
-    because callers compare it with evaluation rows and pick the evaluation table by its type.
+    Local primary keys are converted to the model's own type (int or UUID), so they
+    compare correctly with evaluation rows. Optional identity fields preserve assignment
+    metadata when the referenced row is unavailable.
 
     In RBAC recompute this names the look-ahead object: the object whose creation started
     the recompute, which narrows the work to evaluations on that one object.
@@ -165,9 +166,22 @@ class GenericObject:
     content_type: models.Model
     object_id: int | uuid.UUID | str
     content_type_id: int = field(init=False)
+    parent_reference: str | int | None = None
+    ansible_id: str | None = None
+    _meta: object = field(init=False, repr=False)
 
     def __post_init__(self):
         object.__setattr__(self, 'content_type_id', self.content_type.id)
+        if not self.content_type.is_remote:
+            model = self.content_type.model_class()
+            object.__setattr__(self, '_meta', model._meta)
+            object.__setattr__(self, 'object_id', model._meta.pk.to_python(self.object_id))
+        elif not hasattr(self, '_meta'):
+            object.__setattr__(self, '_meta', StandinMeta(self.content_type, abstract=True))
+        if self.object_id is None:
+            raise ValueError('GenericObject requires a primary key')
+        if self.ansible_id is not None:
+            object.__setattr__(self, 'ansible_id', str(self.ansible_id))
 
     @property
     def pk(self):
@@ -189,18 +203,11 @@ class GenericObject:
 class RemoteObject(GenericObject):
     """Placeholder for objects that live in another project."""
 
-    parent_reference: str | int | None = None
-    ansible_id: str | None = None
     _meta: StandinMeta = field(init=False, repr=False)
 
     def __post_init__(self):
         super().__post_init__()
-        # None means this reference carries no UUID; it never authorizes PK fallback.
-        if self.ansible_id is not None:
-            object.__setattr__(self, 'ansible_id', str(self.ansible_id))
-        if not hasattr(self, '_meta'):
-            object.__setattr__(self, '_meta', StandinMeta(self.content_type, abstract=True))
-        elif self.content_type.model != self._meta.model_name:
+        if self.content_type.model != self._meta.model_name:
             raise RuntimeError(f'RemoteObject created with type {self.content_type} but with type for {self._meta.model_name}')
 
         # Raise an early error if the primary key is obviously not valid for the model type
@@ -277,14 +284,16 @@ def get_local_resource_services() -> tuple[str, str]:
     return ('shared', get_local_resource_prefix())
 
 
-def get_resource_prefix(model: Union[Type[models.Model], models.Model, Type[RemoteObject], RemoteObject]) -> str:
+def get_resource_prefix(model: Union[Type[models.Model], models.Model, Type[RemoteObject], GenericObject]) -> str:
     """The API project designator for given cls, according to the resource registry
 
     This is used for related slug references, like "awx.inventory" to reference
     The inventory model under the service known as awx.
     """
-    if isinstance(model, RemoteObject) or (inspect.isclass(model) and issubclass(model, RemoteObject)):
-        # If it is a remote object, it was only ever created from this to begin with
+    if isinstance(model, GenericObject):
+        return model.content_type.service
+    if inspect.isclass(model) and issubclass(model, RemoteObject):
+        # Remote classes carry their service in the generated model metadata.
         return model._meta.service
 
     if registry := get_resource_registry():

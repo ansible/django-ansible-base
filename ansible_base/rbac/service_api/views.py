@@ -26,7 +26,7 @@ from ..models import (
 )
 from ..pipeline import bulk_give_permissions, remove_assignments
 from ..policies import check_can_remove_assignment, check_content_obj_permission
-from ..remote import RemoteObject
+from ..remote import GenericObject, RemoteObject
 from . import serializers as service_serializers
 
 
@@ -73,7 +73,7 @@ class BatchPermissionTriple(NamedTuple):
 
     role_definition: RoleDefinition
     actor: models.Model
-    content_object: models.Model | RemoteObject | None
+    content_object: models.Model | GenericObject | None
 
 
 class BaseSerivceRoleAssignmentViewSet(

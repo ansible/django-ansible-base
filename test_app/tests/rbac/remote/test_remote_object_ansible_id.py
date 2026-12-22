@@ -206,9 +206,9 @@ def test_remote_reference_fields_are_immutable(foo_type, attribute, dynamic):
         delattr(obj, attribute)
 
 
-@pytest.mark.parametrize('attribute', ['content_type', 'content_type_id', 'object_id'])
+@pytest.mark.parametrize('attribute', ['content_type', 'content_type_id', 'object_id', 'parent_reference', 'ansible_id', '_meta'])
 def test_generic_reference_is_immutable(attribute):
-    obj = GenericObject(DABContentType(id=1), 42)
+    obj = GenericObject(DABContentType(id=1, app_label='test_app', model='inventory'), 42)
     with pytest.raises(FrozenInstanceError):
         setattr(obj, attribute, 43)
     with pytest.raises(FrozenInstanceError):

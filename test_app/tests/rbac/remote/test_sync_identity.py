@@ -5,12 +5,122 @@ from uuid import uuid4
 
 import pytest
 from django.test import override_settings
+from rest_framework.exceptions import PermissionDenied
 
 from ansible_base.lib.utils.response import get_relative_url
 from ansible_base.rbac.models import ObjectRole, RoleEvaluation, RoleTeamAssignment, RoleUserAssignment
-from ansible_base.rbac.remote import RemoteObject
+from ansible_base.rbac.policies import check_content_obj_permission
+from ansible_base.rbac.remote import GenericObject, RemoteObject
 from ansible_base.resource_registry.rest_client import ResourceAPIClient
 from test_app.tests.resource_registry.conftest import enable_reverse_sync  # noqa: F401
+
+
+@pytest.mark.django_db
+def test_local_reference_preserves_local_permissions(rando, inv_rd):
+    obj = GenericObject(inv_rd.content_type, 99999999)
+    with override_settings(ANSIBLE_BASE_ENFORCE_REMOTE_OBJECT_PERMISSIONS=False):
+        with pytest.raises(PermissionDenied):
+            check_content_obj_permission(rando, obj)
+        inv_rd.give_permission(rando, obj)
+        check_content_obj_permission(rando, obj)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('bulk', [False, True])
+def test_local_uuid_must_match_role_type(admin_api_client, rando, team, org_inv_rd, bulk):
+    item = {
+        'role_definition': org_inv_rd.name,
+        'user_ansible_id': str(rando.resource.ansible_id),
+        'object_ansible_id': str(team.resource.ansible_id),
+    }
+    action = 'bulk-assign' if bulk else 'assign'
+    payload = {'from_service': str(uuid4()), 'assignments': [item]} if bulk else item
+    response = admin_api_client.post(get_relative_url(f'serviceuserassignment-{action}'), payload, format='json')
+    assert response.status_code == 400, response.data
+    assert not RoleUserAssignment.objects.filter(role_definition=org_inv_rd).exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('team_actor', [False, True])
+def test_delete_orphaned_local_assignment(admin_api_client, rando, team, inv_rd, team_actor):
+    actor = team if team_actor else rando
+    assignment = inv_rd.give_permission(actor, GenericObject(inv_rd.content_type, 99999999))
+    model = type(assignment)
+    role_id = assignment.object_role_id
+    assert RoleEvaluation.objects.filter(role_id=role_id).exists()
+
+    route = 'roleteamassignment-detail' if team_actor else 'roleuserassignment-detail'
+    response = admin_api_client.delete(get_relative_url(route, kwargs={'pk': assignment.pk}))
+    assert response.status_code == 204, response.data
+    assert not model.objects.filter(pk=assignment.pk).exists()
+    assert not ObjectRole.objects.filter(pk=role_id).exists()
+    assert not RoleEvaluation.objects.filter(role_id=role_id).exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('bulk', [False, True])
+@pytest.mark.parametrize('actor_type', ['user', 'team'])
+def test_service_unassign_missing_local_target_preserves_identity(admin_api_client, rando, team, inv_rd, bulk, actor_type):
+    from ansible_base.rbac.service_api.views import BaseSerivceRoleAssignmentViewSet
+
+    actor = rando if actor_type == 'user' else team
+    ansible_id = str(uuid4())
+    assignment = inv_rd.give_permission(actor, GenericObject(inv_rd.content_type, 99999999, ansible_id=ansible_id))
+    role_id = assignment.object_role_id
+    item = {
+        'role_definition': inv_rd.name,
+        f'{actor_type}_ansible_id': str(actor.resource.ansible_id),
+        'object_id': '99999999',
+    }
+    action = 'bulk-unassign' if bulk else 'unassign'
+    payload = {'from_service': str(uuid4()), 'assignments': [item]} if bulk else item
+    with patch.object(BaseSerivceRoleAssignmentViewSet, 'remote_secondary_sync_unassignment') as sync:
+        response = admin_api_client.post(get_relative_url(f'service{actor_type}assignment-{action}'), payload, format='json')
+    assert response.status_code == (200 if bulk else 204), response.data
+    assert not type(assignment).objects.filter(pk=assignment.pk).exists()
+    assert not ObjectRole.objects.filter(pk=role_id).exists()
+    assert not RoleEvaluation.objects.filter(role_id=role_id).exists()
+    sync.assert_called_once()
+    target = sync.call_args.args[2]
+    assert type(target) is GenericObject
+    assert target.content_type == inv_rd.content_type
+    assert target.pk == 99999999
+    assert target.ansible_id == ansible_id
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('team_actor', [False, True])
+@pytest.mark.parametrize('has_uuid', [False, True])
+def test_orphaned_local_delete_sync_preserves_identity(admin_api_client, rando, team, org_inv_rd, enable_reverse_sync, team_actor, has_uuid):  # noqa: F811
+    actor = team if team_actor else rando
+    ansible_id = str(uuid4()) if has_uuid else None
+    assignment = org_inv_rd.give_permission(actor, GenericObject(org_inv_rd.content_type, 99999999, ansible_id=ansible_id))
+    model = type(assignment)
+    role_id = assignment.object_role_id
+    client = ResourceAPIClient('https://unused.example', '/service-index/')
+    route = 'roleteamassignment-detail' if team_actor else 'roleuserassignment-detail'
+    with (
+        enable_reverse_sync(),
+        override_settings(RESOURCE_SERVER={'URL': 'http://gateway.example.com', 'SECRET_KEY': 'test-secret'}),
+        patch('ansible_base.resource_registry.utils.sync_to_resource_server.get_current_user_resource_client', return_value=client),
+        patch.object(client, '_make_request') as request,
+    ):
+        if has_uuid:
+            response = admin_api_client.delete(get_relative_url(route, kwargs={'pk': assignment.pk}))
+            assert response.status_code == 204, response.data
+        else:
+            with pytest.raises(ValueError, match='required object_ansible_id'):
+                admin_api_client.delete(get_relative_url(route, kwargs={'pk': assignment.pk}))
+    if has_uuid:
+        sent = request.call_args.kwargs['data']
+        assert sent['object_id'] == '99999999'
+        assert sent['object_ansible_id'] == ansible_id
+        assert not model.objects.filter(pk=assignment.pk).exists()
+    else:
+        request.assert_not_called()
+        assert model.objects.filter(pk=assignment.pk).exists()
+        assert ObjectRole.objects.filter(pk=role_id).exists()
+        assert RoleEvaluation.objects.filter(role_id=role_id).exists()
 
 
 @pytest.mark.django_db

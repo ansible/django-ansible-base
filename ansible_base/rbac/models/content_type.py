@@ -13,6 +13,7 @@ from django.utils.translation import gettext_lazy as _
 from ansible_base.lib.mssql.bulk import MSSQLSafeManager, MSSQLSafeQuerySet
 
 from ..remote import (
+    GenericObject,
     RemoteObject,
     get_local_resource_prefix,
     get_local_resource_services,
@@ -96,12 +97,12 @@ class DABContentTypeManager(MSSQLSafeManager[django_models.Model]):
 
     def get_for_model(
         self,
-        model: Union[Type[django_models.Model], django_models.Model, RemoteObject, Type[RemoteObject]],
+        model: Union[Type[django_models.Model], django_models.Model, GenericObject, Type[RemoteObject]],
         for_concrete_model: bool = True,
         service: Optional[str] = None,
     ) -> django_models.Model:
-        # Is a remote object, we only know of these objects by virtue of their content type
-        if isinstance(model, RemoteObject):
+        # Object references carry their content type without requiring a model instance.
+        if isinstance(model, GenericObject):
             ct = model.content_type
             self._add_to_cache(self.db, ct)
             return ct
