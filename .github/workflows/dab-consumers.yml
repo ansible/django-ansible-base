@@ -119,6 +119,120 @@ jobs:
         env:
           PYTEST_ADDOPTS: --disable-warnings
 
+  metrics-service:
+    name: metrics-service
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: metrics-service
+    services:
+      postgres:
+        image: mirror.gcr.io/postgres:15
+        env:
+          POSTGRES_DB: metrics_service
+          POSTGRES_USER: metrics_service
+          POSTGRES_PASSWORD: metrics_service
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: dab
+          show-progress: false
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ansible/metrics-service
+          ref: devel
+          path: metrics-service
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ansible/metrics-utility
+          ref: devel
+          path: metrics-utility
+          persist-credentials: false
+
+      - name: Log tested revisions
+        run: |
+          git -C ../dab log -1 --format='DAB: %H'
+          git log -1 --format='metrics-service: %H'
+          git -C ../metrics-utility log -1 --format='metrics-utility: %H'
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: metrics-service/pyproject.toml
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Install unixODBC runtime
+        run: sudo apt-get update && sudo apt-get install -y libodbc2
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: metrics-utility/tools/mock-segment-server/go.mod
+          # The mock server has no external modules or go.sum.
+          cache: false
+
+      - name: Start mock segment server
+        timeout-minutes: 3
+        run: |
+          go build -C ../metrics-utility/tools/mock-segment-server -o /tmp/mock-segment-server .
+          /tmp/mock-segment-server > /tmp/mock-segment-server.log 2>&1 &
+          for _ in {1..30}; do
+            if curl -sf http://localhost:8765/requests > /dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          cat /tmp/mock-segment-server.log
+          exit 1
+
+      - name: Install metrics-service with current DAB
+        run: |
+          uv sync --frozen --extra mssql
+          uv pip install --python .venv/bin/python -e \
+            '../dab[rest_filters,jwt_consumer,resource_registry,rbac,feature_flags,api_documentation]'
+
+      - name: Verify DAB checkout is installed
+        run: |
+          uv run --no-sync python - <<'PY'
+          from pathlib import Path
+          import ansible_base
+
+          actual = Path(ansible_base.__file__).resolve()
+          expected = Path('../dab/ansible_base/__init__.py').resolve()
+          print(f'Testing DAB from {actual}')
+          assert actual == expected, f'Expected DAB from {expected}, got {actual}'
+          PY
+
+      - name: Run metrics-service tests
+        env:
+          METRICS_SERVICE_DATABASES__default__HOST: localhost
+          METRICS_SERVICE_DATABASES__default__PORT: 5432
+          METRICS_SERVICE_DATABASES__default__USER: metrics_service
+          METRICS_SERVICE_DATABASES__default__PASSWORD: metrics_service
+          METRICS_SERVICE_DATABASES__default__NAME: metrics_service
+          METRICS_SERVICE_DATABASES__default__OPTIONS__sslmode: disable
+          METRICS_SERVICE_DATABASES__awx__HOST: localhost
+          METRICS_SERVICE_DATABASES__awx__USER: awx
+          METRICS_SERVICE_DATABASES__awx__PASSWORD: awx
+          DJANGO_SETTINGS_MODULE: metrics_service.settings
+          METRICS_SERVICE_MODE: test
+          MOCK_SEGMENT_URL: http://localhost:8765
+        # Syncing again would restore the DAB commit pinned in metrics-service's lockfile.
+        run: uv run --no-sync pytest -s -v
+
   jewel:
     name: jewel
     runs-on: ubuntu-24.04
