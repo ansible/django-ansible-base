@@ -5,11 +5,14 @@ import pytest
 from django.contrib.contenttypes.models import ContentType
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
+from rest_framework.request import Request
+from rest_framework.test import APIRequestFactory
 
 from ansible_base.authentication.models import AuthenticatorUser
 from ansible_base.lib.utils.response import get_relative_url
 from ansible_base.resource_registry.models import Resource
 from ansible_base.resource_registry.utils.resource_type_processor import ResourceTypeProcessor
+from ansible_base.resource_registry.views import ResourcesPagination, ResourceViewSet
 from test_app.models import EncryptionModel, Organization
 from test_app.resource_api import APIConfig
 
@@ -572,3 +575,18 @@ def test_resources_list_extra_fields_query_count(admin_api_client, django_user_m
         f"ResourceDataField.to_representation() is doing a per-resource content_object query; "
         f"ResourceViewSet.queryset needs prefetch_related('content_object') when extra_fields=resource_data is requested."
     )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("query_params", ["", "?extra_fields=resource_data"])
+@pytest.mark.filterwarnings("error::django.core.paginator.UnorderedObjectListWarning")
+def test_resources_queryset_ordered_for_pagination(user, query_params):
+    """Paginating ResourceViewSet's queryset directly must not trigger UnorderedObjectListWarning."""
+    request = Request(APIRequestFactory().get(f"/{query_params}"))
+    view = ResourceViewSet()
+    view.request = request
+    view.format_kwarg = None
+    view.action = "list"
+
+    page = ResourcesPagination().paginate_queryset(view.get_queryset(), request, view=view)
+    assert any(item.object_id == str(user.pk) for item in page)
