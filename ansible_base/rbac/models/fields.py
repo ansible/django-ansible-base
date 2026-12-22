@@ -3,12 +3,16 @@ from django.core import checks
 from django.core.exceptions import FieldDoesNotExist, ObjectDoesNotExist
 from django.db import models
 
-from ..remote import RemoteObject
+from ..remote import GenericObject
 from .content_type import DABContentType
 
 
 class FederatedForeignKey(DjangoGenericForeignKey):
-    """A GenericForeignKey variant aware of service boundaries."""
+    """Resolve local rows, missing local references, and remote references.
+
+    Missing local rows return GenericObject; remote types return RemoteObject.
+    Only a target without a content type (a global assignment) returns None.
+    """
 
     def __init__(
         self,
@@ -53,7 +57,7 @@ class FederatedForeignKey(DjangoGenericForeignKey):
 
     def get_content_type(self, obj=None, id=None, using=None, model=None):
         if obj is not None:
-            if isinstance(obj, RemoteObject):
+            if isinstance(obj, GenericObject):
                 return obj.content_type
             return DABContentType.objects.db_manager(obj._state.db).get_for_model(
                 obj.__class__,
@@ -70,15 +74,18 @@ class FederatedForeignKey(DjangoGenericForeignKey):
             return self
 
         ct_id, pk_val = self._get_field_values(instance)
+        if ct_id is None:
+            return None
+
         rel_obj = self.get_cached_value(instance, default=None)
-
-        if self._should_use_cached_object(instance, rel_obj, ct_id):
-            return rel_obj
-
         if self._is_cached_object_valid(rel_obj, ct_id, pk_val):
-            return rel_obj
+            if not isinstance(rel_obj, GenericObject) or not hasattr(instance, 'object_ansible_id'):
+                return rel_obj
+            value = instance.object_ansible_id
+            if rel_obj.ansible_id == (str(value) if value is not None else None):
+                return rel_obj
 
-        rel_obj = self._fetch_related_object(ct_id, pk_val)
+        rel_obj = self._fetch_related_object(ct_id, pk_val, instance)
         self.set_cached_value(instance, rel_obj)
         return rel_obj
 
@@ -89,44 +96,32 @@ class FederatedForeignKey(DjangoGenericForeignKey):
         pk_val = getattr(instance, self.fk_field)
         return ct_id, pk_val
 
-    def _should_use_cached_object(self, instance, rel_obj, ct_id):
-        """Check if we should return the cached object (even if None)."""
-        if rel_obj is not None or not self.is_cached(instance):
-            return False
-
-        # Handle prefetch_related cache issue for remote objects
-        if ct_id is not None:
-            ct = self.get_content_type(id=ct_id)
-            if ct.is_remote:
-                # Remote object incorrectly cached as None - don't use cache
-                return False
-
-        # Local/shared object genuinely None or no content type
-        return True
-
     def _is_cached_object_valid(self, rel_obj, ct_id, pk_val):
         """Check if the cached object matches the current field values."""
         if rel_obj is None:
             return False
 
         ct_match = ct_id == self.get_content_type(obj=rel_obj).id
-        pk_match = ct_match and str(rel_obj.pk) == str(pk_val)
+        pk_match = ct_match and rel_obj._meta.pk.to_python(rel_obj.pk) == rel_obj._meta.pk.to_python(pk_val)
         return pk_match
 
-    def _fetch_related_object(self, ct_id, pk_val):
-        """Fetch the related object from database or create remote object."""
-        if ct_id is None:
-            return None
-
+    def _fetch_related_object(self, ct_id, pk_val, instance):
+        """Load the target row, falling back to a reference when it is unavailable."""
         ct = self.get_content_type(id=ct_id)
         if not ct.is_remote:
-            return self._fetch_local_object(ct, pk_val)
-        else:
-            return ct.get_object_for_this_type(pk=pk_val)
-
-    def _fetch_local_object(self, ct, pk_val):
-        """Fetch local/shared object with exception handling."""
-        try:
-            return ct.get_object_for_this_type(pk=pk_val)
-        except (ObjectDoesNotExist, LookupError):
-            return None
+            # Prefetch already looked for this row when it cached None.
+            if not (self.is_cached(instance) and self.get_cached_value(instance) is None):
+                try:
+                    return ct.get_object_for_this_type(pk=pk_val)
+                except (ObjectDoesNotExist, LookupError):
+                    pass
+        parent_reference = getattr(instance, 'parent_reference', None)
+        if not ct.is_remote and parent_reference is None and getattr(instance, 'object_role_id', None) is not None:
+            parent_reference = instance.object_role.parent_reference
+        reference_class = ct.model_class() if ct.is_remote else GenericObject
+        return reference_class(
+            content_type=ct,
+            object_id=pk_val,
+            parent_reference=parent_reference,
+            ansible_id=getattr(instance, 'object_ansible_id', None),
+        )

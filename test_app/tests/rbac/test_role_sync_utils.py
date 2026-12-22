@@ -2,11 +2,11 @@ from unittest import mock
 
 import pytest
 
+from ansible_base.rbac.remote import resolve_object_identifier
 from ansible_base.rbac.role_sync_utils import (
     _SKIP,
     AssignmentTuple,
     _collect_assignment_tuples,
-    _is_resource_registered,
     _resolve_object_ansible_id,
     get_content_object,
     get_local_assignments,
@@ -106,71 +106,22 @@ def test_get_content_object_falls_back_to_pk_lookup():
 
 
 @pytest.mark.django_db
-def test_get_content_object_falls_back_to_pk_for_registered_model(organization):
-    """get_content_object falls back to PK lookup when ansible_id_or_pk is an
-    integer PK for a resource-registered model.
+@pytest.mark.parametrize('identifier_kind', ['pk', 'missing_uuid', 'none'])
+def test_get_content_object_never_uses_pk_for_registered_model(organization, identifier_kind):
+    from uuid import uuid4
 
-    Resource.ansible_id is a UUIDField; passing "123" raises ValueError at
-    queryset evaluation time. Without the try/except guard, that ValueError
-    would propagate instead of falling through to model.objects.get(pk=...).
-    """
+    from django.core.exceptions import ValidationError
+
     from ansible_base.rbac.models import DABContentType, RoleDefinition
-    from test_app.models import Organization
 
-    org_ct = DABContentType.objects.get_for_model(Organization)
-    rd = RoleDefinition.objects.create(name='Org PK Fallback Read', content_type=org_ct, managed=True)
+    ct = DABContentType.objects.get_for_model(organization)
+    rd = RoleDefinition.objects.create(name='Strict Org Read', content_type=ct, managed=True)
+    identifier = {'pk': str(organization.pk), 'missing_uuid': str(uuid4()), 'none': None}[identifier_kind]
+    at = AssignmentTuple('user1', identifier, rd.name, 'user')
 
-    at = AssignmentTuple(
-        actor_ansible_id='unused',
-        ansible_id_or_pk=str(organization.pk),
-        role_definition_name='Org PK Fallback Read',
-        assignment_type='user',
-    )
-
-    result = get_content_object(rd, at)
-    assert result == organization
-
-
-# ---------------------------------------------------------------------------
-# _is_resource_registered
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.django_db
-def test_is_resource_registered_both_branches():
-    """Exercise both branches of _is_resource_registered in a single test.
-
-    Covers both branches in one worker to ensure pytest-xdist merges
-    branch coverage correctly.
-    """
-    from django.conf import settings
-    from django.test.utils import override_settings
-
-    from ansible_base.resource_registry.registry import get_registry
-    from test_app.models import Organization
-
-    assert _is_resource_registered(Organization) is True
-    assert get_registry() is not None
-
-    with override_settings():
-        delattr(settings, 'ANSIBLE_BASE_RESOURCE_CONFIG_MODULE')
-        assert _is_resource_registered(Organization) is False
-        assert get_registry() is None
-
-
-@pytest.mark.django_db
-def test_is_resource_registered_returns_true_for_registered_model():
-    """_is_resource_registered returns True for models in the resource registry."""
-    from test_app.models import Organization
-
-    assert _is_resource_registered(Organization) is True
-
-
-@pytest.mark.django_db
-def test_is_resource_registered_returns_false_for_unregistered_model():
-    """_is_resource_registered returns False for models not in the registry."""
-    unregistered = mock.Mock(_meta=mock.Mock(label='fake_app.FakeModel'))
-    assert _is_resource_registered(unregistered) is False
+    with mock.patch.object(type(organization).objects, 'get', side_effect=AssertionError('must not look up a local PK')):
+        with pytest.raises((Resource.DoesNotExist, ValidationError)):
+            get_content_object(rd, at)
 
 
 # ---------------------------------------------------------------------------
@@ -178,32 +129,39 @@ def test_is_resource_registered_returns_false_for_unregistered_model():
 # ---------------------------------------------------------------------------
 
 
-def test_resolve_object_ansible_id_global_assignment():
-    """Global assignments (no object_id / no content_type) return None."""
-    assignment = mock.Mock(object_id=None, content_type=None)
-    assert _resolve_object_ansible_id(assignment, {}) is None
+@pytest.mark.parametrize('object_id,content_type', [(None, None), ('42', None)])
+def test_resolve_object_ansible_id_global_assignment(object_id, content_type):
+    assignment = mock.Mock(object_id=object_id, content_type=content_type, object_ansible_id='ignored')
+    assert _resolve_object_ansible_id(assignment) is None
 
 
-def test_resolve_object_ansible_id_non_org_team():
-    """Non-org/team types return the raw object_id."""
-    ct = mock.Mock(model='inventory')
-    assignment = mock.Mock(object_id='42', content_type=ct)
-    assert _resolve_object_ansible_id(assignment, {}) == '42'
+@pytest.mark.django_db
+@pytest.mark.parametrize('model_name', ['inventory', 'organization', 'team', 'authenticator'])
+@pytest.mark.parametrize('stored_id', [None, 'stored-uuid'])
+def test_resolve_object_ansible_id(model_name, stored_id, django_assert_num_queries, caplog):
+    from ansible_base.authentication.models import Authenticator
+    from ansible_base.rbac.models import DABContentType
+    from test_app.models import Inventory, Organization, Team
+
+    model = {'inventory': Inventory, 'organization': Organization, 'team': Team, 'authenticator': Authenticator}[model_name]
+    ct = DABContentType.objects.get_for_model(model)
+    assignment = mock.Mock(object_id='999', content_type=ct, object_ansible_id=stored_id)
+    with django_assert_num_queries(0):
+        result = _resolve_object_ansible_id(assignment)
+    if stored_id is not None:
+        assert result == stored_id
+    elif model_name == 'inventory':
+        assert result == '999'
+    else:
+        assert result is _SKIP
+        assert f'{model_name} 999 is missing its required object_ansible_id, skipping assignment.' in caplog.text
 
 
-def test_resolve_object_ansible_id_org_resolved():
-    """Org/team types return the resolved ansible_id from the map."""
-    ct = mock.Mock(app_label='test_app', model='organization')
-    assignment = mock.Mock(object_id='7', content_type=ct)
-    object_map = {('7', 'test_app', 'organization'): 'resolved-uuid'}
-    assert _resolve_object_ansible_id(assignment, object_map) == 'resolved-uuid'
-
-
-def test_resolve_object_ansible_id_org_missing():
-    """Missing org/team resource returns _SKIP sentinel."""
-    ct = mock.Mock(app_label='test_app', model='organization')
-    assignment = mock.Mock(object_id='999', content_type=ct)
-    assert _resolve_object_ansible_id(assignment, {}) is _SKIP
+@pytest.mark.parametrize('stored_id,expected', [(None, _SKIP), ('', _SKIP), ('remote-uuid', 'remote-uuid')])
+def test_resolve_object_ansible_id_remote(stored_id, expected):
+    ct = mock.Mock(is_remote=True)
+    assignment = mock.Mock(object_id='42', content_type=ct, object_ansible_id=stored_id)
+    assert _resolve_object_ansible_id(assignment) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -237,8 +195,8 @@ def test_collect_assignment_tuples_skips_missing_actors():
 
 
 @pytest.mark.django_db
-def test_collect_assignment_tuples_skips_missing_object_resource():
-    """Assignments with org/team objects lacking a Resource entry are skipped."""
+def test_collect_assignment_tuples_skips_missing_object_ansible_id():
+    """Expected object IDs must be stored even when a Resource exists."""
     from ansible_base.rbac.models import DABContentType, RoleDefinition
     from test_app.models import Organization, User
 
@@ -253,7 +211,7 @@ def test_collect_assignment_tuples_skips_missing_object_resource():
 
     assignment_list = list(RoleUserAssignment.objects.select_related('user', 'role_definition', 'content_type').filter(role_definition=rd))
 
-    Resource.get_resource_for_object(org).delete()
+    assignment_list[0].object_ansible_id = None
 
     result = _collect_assignment_tuples(assignment_list, 'user', 'user')
     assert not any(a.role_definition_name == 'ObjSkip Role' for a in result)
@@ -427,20 +385,98 @@ def test_get_local_assignments_bounded_query_count():
     assert len(ctx.captured_queries) < 15, f"Expected bounded queries but got {len(ctx.captured_queries)}. " "This suggests N+1 query regression."
 
 
-# ---------------------------------------------------------------------------
-# Backward compatibility — imports from sync.py still work
-# ---------------------------------------------------------------------------
+@pytest.mark.django_db
+def test_collect_assignment_tuples_uses_stored_id_without_object_resource(organization, rando, django_assert_num_queries):
+    from ansible_base.rbac.models import DABContentType, RoleDefinition, RoleUserAssignment
+
+    ct = DABContentType.objects.get_for_model(organization)
+    rd = RoleDefinition.objects.create(name='Stored Object ID', content_type=ct, managed=True)
+    rd.give_permission(rando, organization)
+    assignments = list(RoleUserAssignment.objects.select_related('user', 'role_definition', 'content_type').filter(role_definition=rd))
+    expected = AssignmentTuple(str(Resource.get_resource_for_object(rando).ansible_id), str(assignments[0].object_ansible_id), rd.name, 'user')
+    Resource.get_resource_for_object(organization).delete()
+    # Warm the actor content type cache; the only remaining query resolves actors.
+    from django.contrib.contenttypes.models import ContentType
+
+    ContentType.objects.get_for_model(rando)
+    with django_assert_num_queries(1):
+        assert _collect_assignment_tuples(assignments, 'user', 'user') == {expected}
 
 
-def test_backward_compat_imports():
-    from ansible_base.resource_registry.tasks.sync import (  # noqa: F401
-        AssignmentTuple,
-        RemoteAssignmentFetcher,
-        RemoteAssignmentResult,
-        create_local_assignment,
-        delete_local_assignment,
-        get_ansible_id_or_pk,
-        get_content_object,
-        get_local_assignments,
-        get_remote_assignments,
+@pytest.mark.django_db
+def test_get_local_assignments_registered_non_org_team(rando):
+    """Registered types beyond org/team use stored UUIDs and skip missing ones."""
+    from ansible_base.authentication.models import Authenticator
+    from ansible_base.rbac.models import DABContentType, RoleDefinition, RoleUserAssignment
+
+    obj = Authenticator.objects.create(name='Synced Authenticator', type='ansible_base.authentication.authenticator_plugins.local')
+    ct = DABContentType.objects.get_for_model(obj)
+    rd = RoleDefinition.objects.create(name='Synced Authenticator Read', content_type=ct, managed=True)
+    assignment = rd.give_permission(rando, obj)
+    expected = AssignmentTuple(
+        str(Resource.get_resource_for_object(rando).ansible_id),
+        str(Resource.get_resource_for_object(obj).ansible_id),
+        rd.name,
+        'user',
     )
+    assert expected in get_local_assignments()
+    assert get_content_object(rd, expected) == obj
+
+    RoleUserAssignment.objects.filter(pk=assignment.pk).update(object_ansible_id=None)
+    assert not any(a.role_definition_name == rd.name for a in get_local_assignments())
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('operation', ['create_local_assignment', 'delete_local_assignment'])
+@pytest.mark.parametrize('identifier', [None, '', '1'])
+def test_scoped_sync_never_becomes_global_or_uses_pk(operation, identifier, organization, rando):
+    from ansible_base.rbac import role_sync_utils
+    from ansible_base.rbac.models import DABContentType, RoleDefinition
+
+    rd = RoleDefinition.objects.create(name='Strict Scoped Role', content_type=DABContentType.objects.get_for_model(organization), managed=True)
+    at = AssignmentTuple(str(rando.resource.ansible_id), identifier, rd.name, 'user')
+    with mock.patch.object(RoleDefinition, 'give_global_permission') as give, mock.patch.object(RoleDefinition, 'remove_global_permission') as remove:
+        assert getattr(role_sync_utils, operation)(at) is False
+    give.assert_not_called()
+    remove.assert_not_called()
+
+
+@pytest.mark.django_db
+def test_identifier_resolution_uses_stored_id_without_queries(organization, rando, django_assert_num_queries):
+    from ansible_base.rbac.models import DABContentType, RoleDefinition
+
+    rd = RoleDefinition.objects.create(name='Strict Identifier', content_type=DABContentType.objects.get_for_model(organization), managed=True)
+    assignment = rd.give_permission(rando, organization)
+    expected = str(assignment.object_ansible_id)
+    with django_assert_num_queries(0):
+        assert resolve_object_identifier(assignment.content_type, assignment.object_id, assignment.object_ansible_id) == expected
+        assignment.object_ansible_id = None
+        with pytest.raises(ValueError, match='required object_ansible_id'):
+            resolve_object_identifier(assignment.content_type, assignment.object_id, assignment.object_ansible_id)
+
+
+@pytest.mark.django_db
+def test_registered_uuid_pk_is_not_a_resource_uuid(organization):
+    """Even a valid UUID PK cannot rescue a failed Resource lookup."""
+    from ansible_base.rbac.models import DABContentType, RoleDefinition
+    from test_app.models import UUIDModel
+
+    obj = UUIDModel.objects.create(organization=organization)
+    rd = RoleDefinition.objects.create(name='Registered UUID role', content_type=DABContentType.objects.get_for_model(obj), managed=True)
+    at = AssignmentTuple('unused', str(obj.pk), rd.name, 'user')
+    # Model a registered type with a UUID primary key distinct from its Resource UUID.
+    with mock.patch('ansible_base.rbac.role_sync_utils.has_ansible_id', return_value=True):
+        with pytest.raises(Resource.DoesNotExist):
+            get_content_object(rd, at)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('identifier', ['42', '00000000-0000-0000-0000-000000000042'])
+def test_remote_identifier_never_resolves_to_local_object(identifier, django_assert_num_queries):
+    from ansible_base.rbac.models import DABContentType
+
+    ct = DABContentType.objects.create(service='remote', app_label='remote', model='target', pk_field_type='integer')
+    rd = mock.Mock(content_type=ct)
+    at = AssignmentTuple('unused', identifier, 'remote role', 'user')
+    with django_assert_num_queries(0), pytest.raises(ValueError, match='Cannot resolve remote type'):
+        get_content_object(rd, at)

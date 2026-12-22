@@ -119,6 +119,7 @@ def test_find_assignments_large_batches_stay_under_parameter_limit(rando, inv_rd
             content_type=content_type,
             object_id=str(object_id),
             parent_reference='',
+            object_ansible_id=None,
         )
         for object_id in range(OVER_LIMIT_COUNT)
     ]

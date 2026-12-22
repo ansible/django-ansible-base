@@ -73,8 +73,8 @@ def test_resolved_assignment_equality_ignores_parent_reference():
     # differing parent_reference (as would occur with RemoteObject inputs).
     # The old NamedTuple approach would not deduplicate these; the class-level __eq__/__hash__
     # ensures dict.fromkeys() collapses them to one before chunking.
-    ra1 = ResolvedAssignment(rd, user, ct, object_id, 'ref_a')
-    ra2 = ResolvedAssignment(rd, user, ct, object_id, 'ref_b')
+    ra1 = ResolvedAssignment(rd, user, ct, object_id, 'ref_a', None)
+    ra2 = ResolvedAssignment(rd, user, ct, object_id, 'ref_b', None)
     assert ra1 == ra2, "same DB uniqueness key must compare equal regardless of parent_reference"
 
     resolved = [ra1, ra2]

@@ -12,7 +12,7 @@ from ansible_base.lib.utils.settings import get_setting
 from ansible_base.rbac.evaluations import has_super_permission
 from ansible_base.rbac.models import DABPermission, ObjectRole
 from ansible_base.rbac.permission_registry import permission_registry
-from ansible_base.rbac.remote import RemoteObject
+from ansible_base.rbac.remote import GenericObject, RemoteObject
 from ansible_base.rbac.validators import permissions_allowed_for_role
 
 
@@ -134,7 +134,7 @@ def check_content_obj_permission(request_user, obj) -> None:
         if not request_user.has_obj_perm(obj, 'change'):
             raise PermissionDenied
     else:
-        cls = type(obj)
+        cls = obj.content_type.model_class() if isinstance(obj, GenericObject) else type(obj)
         for codename in permissions_allowed_for_role(cls)[cls]:
             if not request_user.has_obj_perm(obj, codename):
                 raise PermissionDenied({'detail': _('You do not have {codename} permission the object').format(codename=codename)})

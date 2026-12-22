@@ -1,11 +1,83 @@
 import inspect
 import uuid
+from dataclasses import dataclass, field
 from typing import Type, Union
 
 from django.apps import apps
 from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
 from django.db import models
 from django.utils.module_loading import import_string
+
+
+def get_resource_registry():
+    """Resource registry is another DAB app, and this returns its registry."""
+    if not apps.is_installed('ansible_base.resource_registry'):
+        return None
+
+    # Extremely risky situation around circular imports
+    from ansible_base.resource_registry.registry import get_registry
+
+    return get_registry()
+
+
+def has_ansible_id(model_class: Type[models.Model]) -> bool:
+    """Whether a local Django model is registered in the configured ResourceRegistry.
+
+    Resolve the class through Django's apps registry, never database metadata or
+    individual Resource rows. Remote stand-ins are not local model classes.
+    """
+    if not inspect.isclass(model_class) or not issubclass(model_class, models.Model):
+        raise TypeError('has_ansible_id requires a local Django model class')
+    model_class = apps.get_model(model_class._meta.app_label, model_class._meta.model_name)
+    registry = get_resource_registry()
+    if registry is None:
+        if apps.is_installed('ansible_base.resource_registry'):
+            raise ImproperlyConfigured('ANSIBLE_BASE_RESOURCE_CONFIG_MODULE is required to determine resource registration')
+        return False
+    try:
+        registry.get_config_for_model(model=model_class)
+    except KeyError:
+        return False
+    return True
+
+
+def object_id_fallback_allowed_for_content_type(content_type) -> bool:
+    """Only known local, unregistered types can use PKs for synchronization.
+
+    Remote registration is unknown here, so absence from the local registry
+    cannot authorize using a remote primary key as an identifier.
+    """
+    if content_type is None or content_type.is_remote:
+        return False
+    # Do not classify a missing local model as an unregistered type.
+    try:
+        model_class = content_type.model_class()
+        if model_class is None:
+            return False
+    except LookupError:
+        return False
+    return not has_ansible_id(model_class)
+
+
+def resolve_object_identifier(content_type, object_id, object_ansible_id=None) -> str | None:
+    """Choose a synchronization identifier without guessing from available data.
+
+    Registered local types and remote types require a resource UUID. Only
+    known local, unregistered types may use a validated primary key.
+    Remote UUIDs supplied by the owning service are preserved.
+    """
+    if content_type is None:
+        return None
+    if object_ansible_id not in (None, ''):
+        return str(object_ansible_id)
+    if not object_id_fallback_allowed_for_content_type(content_type):
+        raise ValueError(f"{content_type.model} {object_id} is missing its required object_ansible_id")
+    if object_id in (None, ''):
+        raise ValueError(f"{content_type.model} requires an object identifier")
+    content_type.model_class()._meta.pk.to_python(object_id)
+    return str(object_id)
+
 
 """
 This module has utilities related to processing of remote objects.
@@ -79,19 +151,37 @@ class StandinMeta:
         self.pk = StandInPK(ct)
 
 
+@dataclass(frozen=True, eq=False)
 class GenericObject:
-    """A reference to one object by its content type id and primary key, without loading the object.
+    """A reference to one object by its content type and primary key, without loading the object.
 
-    object_id must be the model's own primary key type (int or UUID), as given by instance.pk,
-    because callers compare it with evaluation rows and pick the evaluation table by its type.
+    Local primary keys are converted to the model's own type (int or UUID), so they
+    compare correctly with evaluation rows. Optional identity fields preserve assignment
+    metadata when the referenced row is unavailable.
 
     In RBAC recompute this names the look-ahead object: the object whose creation started
     the recompute, which narrows the work to evaluations on that one object.
     """
 
-    def __init__(self, content_type_id: int, object_id: int | uuid.UUID | str):
-        self.content_type_id = content_type_id
-        self.object_id = object_id
+    content_type: models.Model
+    object_id: int | uuid.UUID | str
+    content_type_id: int = field(init=False)
+    parent_reference: str | int | None = None
+    ansible_id: str | None = None
+    _meta: object = field(init=False, repr=False)
+
+    def __post_init__(self):
+        object.__setattr__(self, 'content_type_id', self.content_type.id)
+        if not self.content_type.is_remote:
+            model = self.content_type.model_class()
+            object.__setattr__(self, '_meta', model._meta)
+            object.__setattr__(self, 'object_id', model._meta.pk.to_python(self.object_id))
+        elif not hasattr(self, '_meta'):
+            object.__setattr__(self, '_meta', StandinMeta(self.content_type, abstract=True))
+        if self.object_id is None:
+            raise ValueError('GenericObject requires a primary key')
+        if self.ansible_id is not None:
+            object.__setattr__(self, 'ansible_id', str(self.ansible_id))
 
     @property
     def pk(self):
@@ -109,26 +199,22 @@ class GenericObject:
         return hash((self.content_type_id, self.pk))
 
 
+@dataclass(frozen=True, eq=False)
 class RemoteObject(GenericObject):
     """Placeholder for objects that live in another project."""
 
-    def __init__(self, content_type: models.Model, object_id: Union[int, str], parent_reference=None):
-        super().__init__(content_type.id, object_id)
-        self.content_type = content_type
-        # Since object is remote, we do not have its properties here, so a pointer to the parent can be specified here
-        self.parent_reference = parent_reference
-        if not hasattr(self, '_meta'):
-            # If object is created without a type-specific subclass, do the best we can
-            self._meta = StandinMeta(content_type, abstract=True)
-        else:
-            if content_type.model != self._meta.model_name:
-                raise RuntimeError(f'RemoteObject created with type {content_type} but with type for {self._meta.model_name}')
+    _meta: StandinMeta = field(init=False, repr=False)
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.content_type.model != self._meta.model_name:
+            raise RuntimeError(f'RemoteObject created with type {self.content_type} but with type for {self._meta.model_name}')
 
         # Raise an early error if the primary key is obviously not valid for the model type
         try:
-            self._meta.pk.to_python(object_id)
+            self._meta.pk.to_python(self.object_id)
         except (ValueError, TypeError, AttributeError) as e:
-            raise ValueError(f"Invalid primary key value {object_id} for type {content_type.pk_field_type}, error: {e}")
+            raise ValueError(f"Invalid primary key value {self.object_id} for type {self.content_type.pk_field_type}, error: {e}")
 
     def __repr__(self):
         return f"<RemoteObject {self.content_type} id={self.object_id}>"
@@ -182,17 +268,6 @@ def get_remote_base_class() -> Type[RemoteObject]:
     return RemoteObject
 
 
-def get_resource_registry():
-    """Resource registry is another DAB app, and this returns its registry."""
-    if 'ansible_base.resource_registry' not in settings.INSTALLED_APPS:
-        return None
-
-    # Extremely risky situation around circular imports
-    from ansible_base.resource_registry.registry import get_registry
-
-    return get_registry()
-
-
 def get_local_resource_prefix() -> str:
     """The API project designator for unshared objects local to this service.
 
@@ -209,14 +284,16 @@ def get_local_resource_services() -> tuple[str, str]:
     return ('shared', get_local_resource_prefix())
 
 
-def get_resource_prefix(model: Union[Type[models.Model], models.Model, Type[RemoteObject], RemoteObject]) -> str:
+def get_resource_prefix(model: Union[Type[models.Model], models.Model, Type[RemoteObject], GenericObject]) -> str:
     """The API project designator for given cls, according to the resource registry
 
     This is used for related slug references, like "awx.inventory" to reference
     The inventory model under the service known as awx.
     """
-    if isinstance(model, RemoteObject) or (inspect.isclass(model) and issubclass(model, RemoteObject)):
-        # If it is a remote object, it was only ever created from this to begin with
+    if isinstance(model, GenericObject):
+        return model.content_type.service
+    if inspect.isclass(model) and issubclass(model, RemoteObject):
+        # Remote classes carry their service in the generated model metadata.
         return model._meta.service
 
     if registry := get_resource_registry():

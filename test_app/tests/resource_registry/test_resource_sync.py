@@ -835,7 +835,7 @@ def test_remote_assignment_fetcher_multi_page_with_assignments():
     """Multi-page pagination collects assignments across pages and increments page number."""
     from ansible_base.rbac.models import RoleDefinition
 
-    RoleDefinition.objects.create(name='MultiPageRole', managed=True)
+    RoleDefinition.objects.create(name='MultiPageRole', content_type=RoleDefinition.objects.managed.team_member.content_type, managed=True)
 
     api_client = mock.Mock(spec=["list_user_assignments", "list_team_assignments"])
     page1 = _mock_response(
@@ -894,9 +894,10 @@ def test_remote_assignment_fetcher_handles_connection_error():
 @pytest.mark.django_db
 def test_remote_assignment_fetcher_uses_object_id_fallback():
     """When object_ansible_id is absent, object_id is used instead."""
-    from ansible_base.rbac.models import RoleDefinition
+    from ansible_base.rbac.models import DABContentType, RoleDefinition
+    from test_app.models import Inventory
 
-    RoleDefinition.objects.create(name='FallbackRole', managed=True)
+    RoleDefinition.objects.create(name='FallbackRole', content_type=DABContentType.objects.get_for_model(Inventory), managed=True)
 
     api_client = mock.Mock(spec=["list_user_assignments", "list_team_assignments"])
     api_client.list_user_assignments.return_value = _mock_response(
@@ -1023,10 +1024,10 @@ def test_create_api_client_missing_service_path():
 
 
 @pytest.mark.django_db
-def test_get_ansible_id_or_pk_for_organization():
-    """Test get_ansible_id_or_pk returns ansible_id for organization assignments."""
+def test_resolve_object_identifier_for_organization():
+    """Test resolve_object_identifier returns ansible_id for organization assignments."""
     from ansible_base.rbac.models import DABContentType, RoleDefinition
-    from ansible_base.resource_registry.tasks.sync import get_ansible_id_or_pk
+    from ansible_base.rbac.remote import resolve_object_identifier
     from test_app.models import Organization, User
 
     # Create an organization with resource
@@ -1039,16 +1040,16 @@ def test_get_ansible_id_or_pk_for_organization():
     user = User.objects.create(username='testuser', email='test@example.com')
     assignment = role_def.give_permission(user, org)
 
-    # Test get_ansible_id_or_pk
-    result = get_ansible_id_or_pk(assignment)
+    # Test resolve_object_identifier
+    result = resolve_object_identifier(assignment.content_type, assignment.object_id, assignment.object_ansible_id)
     assert result == str(org_resource.ansible_id)
 
 
 @pytest.mark.django_db
-def test_get_ansible_id_or_pk_for_team():
-    """Test get_ansible_id_or_pk returns ansible_id for team assignments."""
+def test_resolve_object_identifier_for_team():
+    """Test resolve_object_identifier returns ansible_id for team assignments."""
     from ansible_base.rbac.models import DABContentType, RoleDefinition
-    from ansible_base.resource_registry.tasks.sync import get_ansible_id_or_pk
+    from ansible_base.rbac.remote import resolve_object_identifier
     from test_app.models import Organization, Team, User
 
     # Create a team with resource
@@ -1062,16 +1063,16 @@ def test_get_ansible_id_or_pk_for_team():
     user = User.objects.create(username='testuser', email='test@example.com')
     assignment = role_def.give_permission(user, team)
 
-    # Test get_ansible_id_or_pk
-    result = get_ansible_id_or_pk(assignment)
+    # Test resolve_object_identifier
+    result = resolve_object_identifier(assignment.content_type, assignment.object_id, assignment.object_ansible_id)
     assert result == str(team_resource.ansible_id)
 
 
 @pytest.mark.django_db
-def test_get_ansible_id_or_pk_raises_for_missing_resource():
-    """Test get_ansible_id_or_pk raises RuntimeError when organization has no Resource."""
+def test_resolve_object_identifier_raises_for_missing_resource():
+    """Test resolve_object_identifier raises ValueError when organization has no Resource."""
     from ansible_base.rbac.models import DABContentType, RoleDefinition
-    from ansible_base.resource_registry.tasks.sync import get_ansible_id_or_pk
+    from ansible_base.rbac.remote import resolve_object_identifier
     from test_app.models import Organization, User
 
     # Create an organization
@@ -1086,16 +1087,16 @@ def test_get_ansible_id_or_pk_raises_for_missing_resource():
     user = User.objects.create(username='testuser', email='test@example.com')
     assignment = role_def.give_permission(user, org)
 
-    # Test get_ansible_id_or_pk raises
-    with pytest.raises(RuntimeError, match="organization .* was found without an associated Resource"):
-        get_ansible_id_or_pk(assignment)
+    # Test resolve_object_identifier raises
+    with pytest.raises(ValueError, match="organization .* is missing its required object_ansible_id"):
+        resolve_object_identifier(assignment.content_type, assignment.object_id, assignment.object_ansible_id)
 
 
 @pytest.mark.django_db
 def test_get_content_object_for_organization():
     """Test get_content_object retrieves organization by ansible_id."""
     from ansible_base.rbac.models import DABContentType, RoleDefinition
-    from ansible_base.resource_registry.tasks.sync import get_content_object
+    from ansible_base.rbac.role_sync_utils import get_content_object
     from test_app.models import Organization
 
     # Create an organization
@@ -1121,7 +1122,7 @@ def test_get_content_object_for_organization():
 def test_get_content_object_for_team():
     """Test get_content_object retrieves team by ansible_id."""
     from ansible_base.rbac.models import DABContentType, RoleDefinition
-    from ansible_base.resource_registry.tasks.sync import get_content_object
+    from ansible_base.rbac.role_sync_utils import get_content_object
     from test_app.models import Organization, Team
 
     # Create a team
@@ -1295,10 +1296,10 @@ def test_assignment_tuple_equality_comparison():
 
 
 @pytest.mark.django_db
-def test_get_ansible_id_or_pk_for_non_org_team():
-    """Test get_ansible_id_or_pk returns object_id for non-org/team models."""
+def test_resolve_object_identifier_for_unregistered_type():
+    """Unregistered local types may use their primary key."""
     from ansible_base.rbac.models import DABContentType, RoleDefinition
-    from ansible_base.resource_registry.tasks.sync import get_ansible_id_or_pk
+    from ansible_base.rbac.remote import resolve_object_identifier
     from test_app.models import Inventory, Organization
 
     # Create inventory (not org/team)
@@ -1313,7 +1314,7 @@ def test_get_ansible_id_or_pk_for_non_org_team():
     assignment = role_def.give_permission(user, inventory)
 
     # Should return object_id (pk) instead of ansible_id
-    result = get_ansible_id_or_pk(assignment)
+    result = resolve_object_identifier(assignment.content_type, assignment.object_id, assignment.object_ansible_id)
     assert result == str(inventory.pk)
 
 
@@ -1321,7 +1322,7 @@ def test_get_ansible_id_or_pk_for_non_org_team():
 def test_get_content_object_for_non_org_team():
     """Test get_content_object retrieves non-org/team objects by pk."""
     from ansible_base.rbac.models import DABContentType, RoleDefinition
-    from ansible_base.resource_registry.tasks.sync import (
+    from ansible_base.rbac.role_sync_utils import (
         AssignmentTuple,
         get_content_object,
     )
@@ -1719,3 +1720,61 @@ def test_sync_assignments_shields_affected_pair_but_allows_other_deletions(stdou
 
     # Only the genuinely revoked assignment should be deleted.
     mock_delete.assert_called_once_with(revoked_tuple)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('model_name', ['organization', 'team', 'authenticator'])
+@pytest.mark.parametrize('assignment_type', ['user', 'team'])
+@pytest.mark.parametrize('missing_id', [None, ''])
+def test_remote_registered_types_never_fall_back_to_valid_pk(model_name, assignment_type, missing_id):
+    from ansible_base.authentication.models import Authenticator
+    from ansible_base.rbac.models import DABContentType
+    from test_app.models import Organization, Team
+
+    model = {'organization': Organization, 'team': Team, 'authenticator': Authenticator}[model_name]
+    rd = RoleDefinition.objects.create(name='Strict Remote ID', content_type=DABContentType.objects.get_for_model(model), managed=True)
+    actor_id = str(uuid4())
+    good_id = str(uuid4())
+    api_client = mock.Mock(spec=['list_user_assignments', 'list_team_assignments'])
+    api_client.list_user_assignments.return_value = _mock_response()
+    api_client.list_team_assignments.return_value = _mock_response()
+    getattr(api_client, f'list_{assignment_type}_assignments').return_value = _mock_response(
+        body={
+            'results': [
+                {f'{assignment_type}_ansible_id': actor_id, 'role_definition': rd.name, 'object_id': '42', 'object_ansible_id': missing_id},
+                {f'{assignment_type}_ansible_id': actor_id, 'role_definition': rd.name, 'object_id': '43', 'object_ansible_id': good_id},
+            ],
+            'next': None,
+        }
+    )
+    result = RemoteAssignmentFetcher(api_client).fetch()
+    assert result.is_complete
+    assert result.protected_pairs == frozenset([(actor_id, rd.name, assignment_type)])
+    assert result.assignments == {AssignmentTuple(actor_id, good_id, rd.name, assignment_type)}
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('pk_field_type,object_id', [('integer', '42'), ('uuid', '00000000-0000-0000-0000-000000000042')])
+@pytest.mark.parametrize('assignment_type', ['user', 'team'])
+def test_remote_type_missing_uuid_protects_local_assignments(pk_field_type, object_id, assignment_type):
+    from ansible_base.rbac.models import DABContentType
+
+    ct = DABContentType.objects.create(service='remote', app_label='remote', model='target', pk_field_type=pk_field_type)
+    rd = RoleDefinition.objects.create(name='Remote UUID Required', content_type=ct, managed=True)
+    actor_id, object_uuid = str(uuid4()), str(uuid4())
+    api_client = mock.Mock(spec=['list_user_assignments', 'list_team_assignments'])
+    api_client.list_user_assignments.return_value = _mock_response()
+    api_client.list_team_assignments.return_value = _mock_response()
+    getattr(api_client, f'list_{assignment_type}_assignments').return_value = _mock_response(
+        body={
+            'results': [
+                {f'{assignment_type}_ansible_id': actor_id, 'role_definition': rd.name, 'object_id': object_id},
+                {f'{assignment_type}_ansible_id': actor_id, 'role_definition': rd.name, 'object_id': object_id, 'object_ansible_id': object_uuid},
+            ],
+            'next': None,
+        }
+    )
+    result = RemoteAssignmentFetcher(api_client).fetch()
+    assert result.is_complete
+    assert result.assignments == {AssignmentTuple(actor_id, object_uuid, rd.name, assignment_type)}
+    assert result.protected_pairs == frozenset([(actor_id, rd.name, assignment_type)])
