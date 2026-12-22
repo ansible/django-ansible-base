@@ -60,15 +60,65 @@ def test_delete_orphaned_local_assignment(admin_api_client, rando, team, inv_rd,
 @pytest.mark.django_db
 @pytest.mark.parametrize('bulk', [False, True])
 @pytest.mark.parametrize('actor_type', ['user', 'team'])
-def test_service_unassign_missing_local_target_preserves_identity(admin_api_client, rando, team, inv_rd, bulk, actor_type):
+@pytest.mark.parametrize('role_fixture, target_fixture', [('inv_rd', 'inventory'), ('org_inv_rd', 'organization')])
+def test_assign_missing_local_target_is_rejected(admin_api_client, rando, team, request, role_fixture, target_fixture, actor_type, bulk):
+    role = request.getfixturevalue(role_fixture)
+    actor = rando if actor_type == 'user' else team
+    item = {
+        'role_definition': role.name,
+        f'{actor_type}_ansible_id': str(actor.resource.ansible_id),
+        'object_id': '99999999',
+    }
+    action = 'bulk-assign' if bulk else 'assign'
+    if bulk:
+        target = request.getfixturevalue(target_fixture)
+        payload = {'from_service': str(uuid4()), 'assignments': [dict(item, object_id=str(target.pk)), item]}
+    else:
+        payload = item
+    response = admin_api_client.post(get_relative_url(f'service{actor_type}assignment-{action}'), payload, format='json')
+    assert response.status_code == 400, response.data
+    errors = response.data['assignments'][1] if bulk else response.data
+    assert errors['object_id'] == ['Object does not exist.']
+    assert not RoleUserAssignment.objects.filter(role_definition=role).exists()
+    assert not RoleTeamAssignment.objects.filter(role_definition=role).exists()
+    assert not ObjectRole.objects.filter(role_definition=role).exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('bulk', [False, True])
+def test_assign_uuid_with_missing_local_row_is_rejected(admin_api_client, rando, organization, org_inv_rd, bulk):
+    from ansible_base.resource_registry.models import Resource
+
+    resource = organization.resource
+    Resource.objects.filter(pk=resource.pk).update(object_id='99999999')
+    item = {
+        'role_definition': org_inv_rd.name,
+        'user_ansible_id': str(rando.resource.ansible_id),
+        'object_ansible_id': str(resource.ansible_id),
+    }
+    action = 'bulk-assign' if bulk else 'assign'
+    payload = {'from_service': str(uuid4()), 'assignments': [item]} if bulk else item
+    response = admin_api_client.post(get_relative_url(f'serviceuserassignment-{action}'), payload, format='json')
+    assert response.status_code == 400, response.data
+    errors = response.data['assignments'][0] if bulk else response.data
+    assert errors['object_id'] == ['Object does not exist.']
+    assert not RoleUserAssignment.objects.filter(role_definition=org_inv_rd).exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('bulk', [False, True])
+@pytest.mark.parametrize('actor_type', ['user', 'team'])
+@pytest.mark.parametrize('role_fixture', ['inv_rd', 'org_inv_rd'])
+def test_service_unassign_missing_local_target_preserves_identity(admin_api_client, rando, team, request, role_fixture, bulk, actor_type):
     from ansible_base.rbac.service_api.views import BaseSerivceRoleAssignmentViewSet
 
+    role = request.getfixturevalue(role_fixture)
     actor = rando if actor_type == 'user' else team
     ansible_id = str(uuid4())
-    assignment = inv_rd.give_permission(actor, GenericObject(inv_rd.content_type, 99999999, ansible_id=ansible_id))
+    assignment = role.give_permission(actor, GenericObject(role.content_type, 99999999, ansible_id=ansible_id))
     role_id = assignment.object_role_id
     item = {
-        'role_definition': inv_rd.name,
+        'role_definition': role.name,
         f'{actor_type}_ansible_id': str(actor.resource.ansible_id),
         'object_id': '99999999',
     }
@@ -83,7 +133,7 @@ def test_service_unassign_missing_local_target_preserves_identity(admin_api_clie
     sync.assert_called_once()
     target = sync.call_args.args[2]
     assert type(target) is GenericObject
-    assert target.content_type == inv_rd.content_type
+    assert target.content_type == role.content_type
     assert target.pk == 99999999
     assert target.ansible_id == ansible_id
 

@@ -1215,14 +1215,7 @@ class TestValidationErrors:
         assert response.status_code == 400, response.data
         assert "Can not provide either 'object_id' or 'object_ansible_id' for system role" in str(response.data)
 
-    def test_object_role_with_nonexistent_object_creates_local_assignment(self, admin_api_client, rando, inv_rd):
-        """An absent local row does not turn its content type into a remote type."""
-        from ansible_base.rbac.remote import GenericObject
-        from ansible_base.rbac.service_api.serializers import resolve_assignment_object
-
-        obj = resolve_assignment_object(inv_rd, {'object_id': '99999'})
-        assert type(obj) is GenericObject
-        assert obj.pk == 99999
+    def test_object_role_with_nonexistent_object_is_rejected(self, admin_api_client, rando, inv_rd):
         url = get_relative_url('serviceuserassignment-assign')
         data = {
             "role_definition": inv_rd.name,
@@ -1231,8 +1224,8 @@ class TestValidationErrors:
         }
 
         response = admin_api_client.post(url, data=data)
-        assert response.status_code == 201, response.data
-        assert str(response.data["object_id"]) == "99999"
+        assert response.status_code == 400, response.data
+        assert response.data['object_id'] == ['Object does not exist.']
 
     def test_object_role_without_object_specified_error(self, admin_api_client, rando, inv_rd):
         """Test that object role without object_id raises validation error"""

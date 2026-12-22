@@ -138,6 +138,10 @@ class BaseAssignmentSerializer(serializers.ModelSerializer):
             if not self.partial and not has_object_id and not has_object_ansible_id:
                 raise serializers.ValidationError("You must provide either 'object_id' or 'object_ansible_id'.")
             obj = resolve_assignment_object(rd, attrs)
+            # Creation requires the local row; removal only needs its identity.
+            action = getattr(self.context.get('view'), 'action', None)
+            if action not in ('unassign', 'bulk_unassign') and isinstance(obj, GenericObject) and not rd.content_type.is_remote:
+                raise serializers.ValidationError({'object_id': 'Object does not exist.'})
             attrs['object_id'] = str(obj.pk)
             attrs['_content_object'] = obj
         else:
