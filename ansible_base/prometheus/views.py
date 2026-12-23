@@ -50,6 +50,48 @@ def _build_registry():
     return REGISTRY
 
 
+def _parse_metadata(line: str) -> tuple[str, str, str | None] | None:
+    """Return (directive, family name, metric type) for a HELP/TYPE line, or None."""
+    metadata = _METADATA.match(line)
+    if not metadata:
+        return None
+    directive, name, metric_type = metadata.groups()
+    if name.startswith('"'):
+        # Parse the name as HELP to avoid the parser's counter normalization.
+        name = next(iter(text_string_to_metric_families(f'# HELP {name}'))).name
+    return directive, name, metric_type
+
+
+def _sample_family_name(line: str) -> str:
+    """Return the metric name a sample line exposes."""
+    match = _SAMPLE_NAME.match(line)
+    if match:
+        return match.group()
+    # UTF-8 exposition can put a quoted metric name inside the braces.
+    return next(iter(text_string_to_metric_families(line))).name
+
+
+def _register_family_suffixes(sample_families: dict[str, str], name: str, metric_type: str | None) -> None:
+    """Map histogram/summary sample names (e.g. ``_bucket``) back to their family."""
+    for suffix in _FAMILY_SUFFIXES.get(metric_type, ()):
+        sample_families[name + suffix] = name
+
+
+def _line_family_name(line: str, sample_families: dict[str, str]) -> str | None:
+    """Resolve the family name for a metadata or sample line, or None if unrecognized."""
+    if not line.startswith('#'):
+        name = _sample_family_name(line)
+        return sample_families.get(name, name)
+
+    metadata = _parse_metadata(line)
+    if metadata is None:
+        return None
+    directive, name, metric_type = metadata
+    if directive == 'TYPE':
+        _register_family_suffixes(sample_families, name, metric_type)
+    return name
+
+
 def _filter_by_metric_name(text: bytes, name_filter: str) -> bytes:
     """Keep only metric families whose name contains name_filter."""
     result = []
@@ -58,22 +100,9 @@ def _filter_by_metric_name(text: bytes, name_filter: str) -> bytes:
         stripped = line.strip()
         if not stripped:
             continue
-        if stripped.startswith('#'):
-            metadata = _METADATA.match(stripped)
-            if not metadata:
-                continue
-            directive, name, metric_type = metadata.groups()
-            if name.startswith('"'):
-                # Parse the name as HELP to avoid the parser's counter normalization.
-                name = next(iter(text_string_to_metric_families(f'# HELP {name}'))).name
-            if directive == 'TYPE':
-                for suffix in _FAMILY_SUFFIXES.get(metric_type, ()):
-                    sample_families[name + suffix] = name
-        else:
-            match = _SAMPLE_NAME.match(stripped)
-            # UTF-8 exposition can put a quoted metric name inside the braces.
-            name = match.group() if match else next(iter(text_string_to_metric_families(stripped))).name
-            name = sample_families.get(name, name)
+        name = _line_family_name(stripped, sample_families)
+        if name is None:
+            continue
         if name_filter in name:
             result.append(line)
     return ''.join(result).encode()
