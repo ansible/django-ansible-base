@@ -498,6 +498,37 @@ def test_load_child_of_org():
 
 
 @pytest.mark.django_db
+def test_load_remote_type_ignores_unknown_additive_field():
+    """An additive field unknown to this (older) consumer must not raise FieldError."""
+    DABContentType.objects.load_remote_objects(
+        [
+            {
+                'service': 'fooland',
+                'app_label': 'foop',
+                'model': 'fooser',
+                'parent_content_type': None,
+                'some_future_field': 'unexpected-value',
+            }
+        ]
+    )
+    ct = DABContentType.objects.get(service='fooland', app_label='foop', model='fooser')
+    assert not hasattr(ct, 'some_future_field')
+
+    # Calling again (update path) with the unknown field present must also succeed
+    DABContentType.objects.load_remote_objects(
+        [
+            {
+                'service': 'fooland',
+                'app_label': 'foop',
+                'model': 'fooser',
+                'parent_content_type': None,
+                'some_future_field': 'unexpected-value',
+            }
+        ]
+    )
+
+
+@pytest.mark.django_db
 def test_reload_permissions(admin_api_client):
     url = get_relative_url('dabpermission-list')
     response = admin_api_client.get(url + '?page_size=200', format="json")
@@ -514,6 +545,38 @@ def test_reload_permissions(admin_api_client):
     assert response.status_code == 200, response.data
 
     assert response.data['results'] == original
+
+
+@pytest.mark.django_db
+def test_load_remote_permission_ignores_unknown_additive_field(foo_type):
+    """An additive field unknown to this (older) consumer must not raise FieldError."""
+    DABPermission.objects.load_remote_objects(
+        [
+            {
+                'codename': 'frob_foo',
+                'content_type': foo_type.api_slug,
+                'api_slug': f'{foo_type.api_slug}.frob_foo',
+                'name': 'Can frob foo',
+                'some_future_field': 'unexpected-value',
+            }
+        ]
+    )
+    perm = DABPermission.objects.get(codename='frob_foo', content_type=foo_type)
+    assert perm.name == 'Can frob foo'
+    assert not hasattr(perm, 'some_future_field')
+
+    # Calling again (update path) with the unknown field present must also succeed
+    DABPermission.objects.load_remote_objects(
+        [
+            {
+                'codename': 'frob_foo',
+                'content_type': foo_type.api_slug,
+                'api_slug': f'{foo_type.api_slug}.frob_foo',
+                'name': 'Can frob foo',
+                'some_future_field': 'unexpected-value',
+            }
+        ]
+    )
 
 
 @pytest.mark.django_db

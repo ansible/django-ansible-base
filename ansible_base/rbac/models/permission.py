@@ -18,11 +18,16 @@ class DABPermissionManager(MSSQLSafeManager):
         update_managed being True will refresh the managed roles like Organization Admin
         so that if the algorithm includes any new permissions, those are added.
         """
+        # A remote service may send additive fields this (older) consumer does not know about yet,
+        # e.g. during a rolling upgrade. Drop anything that is not a real field on the local model
+        # so get_or_create does not raise FieldError trying to set an unknown attribute.
+        model_fields = {field.name for field in self.model._meta.get_fields() if field.concrete}
         for remote_perm_raw in remote_data:
             remote_perm = remote_perm_raw.copy()
             codename = remote_perm.pop('codename')
             ct_slug = remote_perm.pop('content_type')
             ct = DABContentType.objects.get(api_slug=ct_slug)
+            remote_perm = {key: value for key, value in remote_perm.items() if key in model_fields}
             ct, _ = self.get_or_create(codename=codename, content_type=ct, defaults=remote_perm)
 
         if update_managed:
