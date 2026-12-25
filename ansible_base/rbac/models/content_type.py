@@ -228,6 +228,10 @@ class DABContentTypeManager(MSSQLSafeManager[django_models.Model]):
         # For test reasons, it can be very hard to assure the post_migrate logic runs in all cases
         # so we just put in the id field manually which avoids any conflict with existing records
         max_id = self.aggregate(Max('id'))['id__max'] or 0
+        # A remote service may send additive fields this (older) consumer does not know about yet,
+        # e.g. during a rolling upgrade. Drop anything that is not a real field on the local model
+        # so get_or_create does not raise FieldError trying to set an unknown attribute.
+        model_fields = {field.name for field in self.model._meta.get_fields() if field.concrete}
         for remote_type_raw in remote_data:
             defaults = remote_type_raw.copy()
             service = defaults.pop('service')
@@ -235,6 +239,7 @@ class DABContentTypeManager(MSSQLSafeManager[django_models.Model]):
             pct_slug = defaults.pop('parent_content_type')
             max_id += 1
             defaults['id'] = max_id
+            defaults = {key: value for key, value in defaults.items() if key in model_fields}
             ct, _ = self.get_or_create(service=service, model=model, defaults=defaults)
             parent_mapping[ct] = pct_slug
 
