@@ -52,6 +52,20 @@ you can pass a comma separated list of reserved names.
 This will prevent 400 errors for requests like `/api/v1/organizations/?extra_querystring=foo`.
 No filtering would be done in this case, the query string would simply be ignored.
 
+### Check for field name conflicts
+
+Run `python manage.py check --deploy --tag rest_filters` to find model fields whose
+names appear in `ANSIBLE_BASE_REST_FILTERS_RESERVED_NAMES`. To check just one app,
+add its app label after `check`.
+
+For example, if a model declares a field named `type`, the check reports
+`ansible_base.rest_filters.W001`. The field lookup backend skips `?type=example`
+because another backend can use that parameter. Use `?type__exact=example` for
+an exact field match if that lookup is allowed.
+
+The check inspects model declarations, including models without an API endpoint.
+It does not inspect per-view reservations or change how requests are filtered.
+
 If you want to do this on a view level, not for the whole app, then add `rest_filters_reserved_names` to the view.
 
 ```python
