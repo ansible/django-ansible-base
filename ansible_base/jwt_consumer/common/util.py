@@ -57,8 +57,8 @@ def validate_x_trusted_proxy_header(header_value: str, ignore_cache=False) -> bo
     # Validate that the header has been cut within the last 1000ms (by default)
     try:
         header_age_ms = round((time.time_ns() - int(timestamp)) / 1000000)
-        if header_age_ms > get_setting('trusted_header_timeout', 1000):
-            logger.warning(f"Timestamp {timestamp} was too old by {header_age_ms}ms to be valid-alter trusted_header_timeout if needed")
+        if header_age_ms > get_setting('TRUSTED_HEADER_TIMEOUT', 1000):
+            logger.warning(f"Timestamp {timestamp} was too old by {header_age_ms}ms to be valid-alter TRUSTED_HEADER_TIMEOUT if needed")
             return False
     except ValueError:
         logger.warning(f"Unable to convert timestamp (base64) {b64encode(timestamp.encode('UTF-8')).decode()} into an integer")

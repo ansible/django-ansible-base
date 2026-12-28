@@ -46,6 +46,12 @@ class TestValidateTrustedProxy:
             ):
                 assert validate_x_trusted_proxy_header(header) is False
 
+    def test_header_timeout_reads_uppercase_setting(self, rsa_keypair):
+        header = generate_x_trusted_proxy_header(rsa_keypair.private)
+        with override_settings(ANSIBLE_BASE_JWT_KEY=rsa_keypair.public, TRUSTED_HEADER_TIMEOUT=3000):
+            time.sleep(1.1)
+            assert validate_x_trusted_proxy_header(header) is True
+
     def test_invalid_header_timestamp(self, expected_log, rsa_keypair):
         header = generate_x_trusted_proxy_header(rsa_keypair.private)
         _, signed_part = header.split('-')
