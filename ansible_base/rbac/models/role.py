@@ -764,8 +764,8 @@ class ObjectRole(ObjectRoleFields):
             # Add evaluations for add permission to children which are parents of the permission model
             # this only matters when for multi-layer inheritance (grandchildren)
             if issubclass(permission_model, RemoteObject):
-                eval_ct = permission_content_type.parent_content_type
-                if eval_ct == role_content_type:
+                eval_ct = permission_content_type.parent_content_type_id
+                if eval_ct == role_content_type.pk:
                     return (None, None, None)  # this permission is for a direct child model
             else:
                 for path, model in permission_registry.get_child_models(role_model):
