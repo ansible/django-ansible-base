@@ -2,7 +2,7 @@ import uuid
 
 import pytest
 
-from ansible_base.rbac.models import DABContentType, DABPermission, RoleDefinition, RoleUserAssignment
+from ansible_base.rbac.models import DABContentType, DABPermission, RoleDefinition, RoleEvaluation, RoleUserAssignment
 from ansible_base.rbac.remote import RemoteObject
 from test_app.models import User
 
@@ -150,3 +150,37 @@ def test_org_roles_same_type_different_service(rando, organization):
         ], f'User should have permission to exactly {service_name} resource'
 
         rds[service_name].remove_permission(rando, organization)
+
+
+@pytest.mark.django_db
+def test_remote_grandchild_add_permission(rando, organization, foo_type, foo_rd):
+    """An organization grant should evaluate add_bar on the intermediate remote foo."""
+    bar_type = DABContentType.objects.create(service='foo', app_label='foo', model='bar', parent_content_type=foo_type)
+    add_bar = DABPermission.objects.create(content_type=bar_type, codename='add_bar')
+    foo = RemoteObject(content_type=foo_type, object_id=42, parent_reference=organization.pk)
+    foo_rd.give_permission(rando, foo)
+    org_rd = RoleDefinition.objects.create_from_permissions(
+        name='Bar creator', permissions=['shared.view_organization', add_bar.api_slug], content_type=DABContentType.objects.get_for_model(organization)
+    )
+
+    assignment = org_rd.give_permission(rando, organization)
+
+    assert RoleEvaluation.objects.filter(role=assignment.object_role, content_type_id=foo_type.pk, object_id=foo.pk, codename='add_bar').exists()
+
+
+@pytest.mark.django_db
+def test_remote_add_and_local_view_use_separate_child_queries(rando, organization, inventory):
+    """An inventory exists locally even when no remote assignment references it."""
+    inv_type = DABContentType.objects.get_for_model(inventory)
+    bar_type = DABContentType.objects.create(service='foo', app_label='foo', model='bar', parent_content_type=inv_type)
+    add_bar = DABPermission.objects.create(content_type=bar_type, codename='add_bar')
+    org_rd = RoleDefinition.objects.create_from_permissions(
+        name='Inventory viewer and bar creator',
+        permissions=['shared.view_organization', 'view_inventory', add_bar.api_slug],
+        content_type=DABContentType.objects.get_for_model(organization),
+    )
+
+    assignment = org_rd.give_permission(rando, organization)
+
+    rows = RoleEvaluation.objects.filter(role=assignment.object_role, content_type_id=inv_type.pk, object_id=inventory.pk)
+    assert set(rows.values_list('codename', flat=True)) == {'view_inventory'}
