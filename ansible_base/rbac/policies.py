@@ -83,6 +83,7 @@ def can_change_user(
     target_user: Optional[AbstractBaseUser],
     can_self_edit: bool = True,
     self_edit_setting: str = 'ALLOW_USER_EMAIL_SELF_EDIT',
+    unconditional_self_edit: bool = True,
 ) -> bool:
     """Tells if the request user can modify details of the target user"""
     if request_user is None or target_user is None:
@@ -93,10 +94,24 @@ def can_change_user(
     elif target_user.is_superuser:
         return False  # target is a superuser and request user is not
 
+    # Unconditional self-edit (the default) must not depend on MANAGE_ORGANIZATION_AUTH:
+    # that setting governs org-admins managing *other* users, not a user managing themselves.
+    # Callers that need the pre-fix behavior -- self-edit honored only once
+    # MANAGE_ORGANIZATION_AUTH is enabled -- pass unconditional_self_edit=False. This is an
+    # unrelated RBAC control (e.g. check_can_remove_assignment's self-role-removal check)
+    # that this fix must not alter.
+    if request_user.pk == target_user.pk and can_self_edit and unconditional_self_edit:
+        return True
+
     if not get_setting('MANAGE_ORGANIZATION_AUTH', False):
         return False
 
-    if request_user.pk == target_user.pk and (can_self_edit or get_setting(self_edit_setting, False)):
+    # Opt-in self-edit overrides (e.g. ALLOW_USER_EMAIL_SELF_EDIT, ALLOW_USER_USERNAME_SELF_EDIT)
+    # remain tied to MANAGE_ORGANIZATION_AUTH; that coupling is intentional for these
+    # CVE-hardened fields -- not the sequencing bug being fixed here. can_self_edit also
+    # falls through to here (rather than the unconditional branch above) when
+    # unconditional_self_edit=False.
+    if request_user.pk == target_user.pk and (get_setting(self_edit_setting, False) or (can_self_edit and not unconditional_self_edit)):
         return True
 
     # If the user is not in any organizations, answer can not consider organization permissions
@@ -151,7 +166,11 @@ def check_can_remove_assignment(request_user: Model, assignment: Model):
 
     assignment_model_name = assignment._meta.model_name
     if assignment_model_name == 'roleuserassignment':
-        if can_change_user(request_user, assignment.user):
+        # Self-role-removal is an unrelated RBAC control from this self-edit fix,
+        # so it keeps its pre-existing behavior: a user can remove their own role
+        # assignment only once MANAGE_ORGANIZATION_AUTH is enabled (its registered
+        # default) -- see test_remove_object_assignment_yourself.
+        if can_change_user(request_user, assignment.user, unconditional_self_edit=False):
             return
     elif assignment_model_name == 'roleteamassignment':
         if request_user.has_obj_perm(assignment.team, 'change'):

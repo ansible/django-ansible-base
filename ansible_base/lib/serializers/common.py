@@ -1,5 +1,7 @@
 import logging
 
+from django.apps import apps
+from django.contrib.auth.hashers import identify_hasher
 from django.db.models.fields import NOT_PROVIDED
 from django.utils.translation import gettext_lazy as _
 from rest_framework import serializers
@@ -111,6 +113,63 @@ class CommonUserSerializer(EmailAdminOnlyMixin, UsernameAdminOnlyMixin, CommonMo
     Restricts email and username changes to admins via dedicated mixins.
     """
 
+    def create(self, validated_data):
+        # Peek rather than pop: subclasses (e.g. downstream User serializers) may
+        # read validated_data['password'] themselves after calling super().create(),
+        # so the dict they passed in must come back unmodified.
+        password_submitted = 'password' in validated_data
+        password = validated_data.get('password')
+        instance = super().create({key: value for key, value in validated_data.items() if key != 'password'})
+        if password_submitted:
+            self._apply_password(instance, password)
+        return instance
+
+    def update(self, instance, validated_data):
+        # Peek rather than pop (see create() above).
+        password_submitted = 'password' in validated_data
+        password = validated_data.get('password')
+        instance = super().update(instance, {key: value for key, value in validated_data.items() if key != 'password'})
+        if password_submitted:
+            self._apply_password(instance, password)
+        return instance
+
+    @staticmethod
+    def _apply_password(instance, password):
+        # An omitted password key is handled by the caller (nothing to apply here).
+        # A resubmission of the masked placeholder (e.g. a downstream consumer that
+        # lists 'password' in encrypted_fields, like the AAP Gateway, shows this
+        # instead of the real hash) means unchanged -- same convention
+        # AbstractCommonModelSerializer.update() uses for every other masked field.
+        if password == ENCRYPTED_STRING:
+            return
+        # A submitted-but-blank/whitespace password is an explicit request to disable
+        # local login, distinct from omitting the field entirely. No-op if login is
+        # already disabled, to avoid a wasted write on every repeat resubmission.
+        if not password or not password.strip():
+            if instance.has_usable_password():
+                instance.set_unusable_password()
+                instance.save(update_fields=['password'])
+            return
+        # If the submitted value matches the current hash, it's an unmodified
+        # resubmission (e.g. a client fetching and PUTting back the full object)
+        # rather than a real password change -- hashing it again would corrupt login.
+        if password == instance.password:
+            return
+        # A value that matches a recognized encoded-hash format (per the configured
+        # PASSWORD_HASHERS) but isn't the current hash is a stale or foreign hash --
+        # e.g. a client resubmitting a representation cached from before the password
+        # was last changed elsewhere -- not a real chosen password. Hashing it as
+        # literal plaintext would silently replace the account's password with the
+        # hash string itself. Reject it instead of storing it.
+        try:
+            identify_hasher(password)
+        except ValueError:
+            pass
+        else:
+            raise ValidationError(_('Password does not appear to be a valid plaintext password.'))
+        instance.set_password(password)
+        instance.save(update_fields=['password'])
+
     def validate(self, data):
         if models.get_system_user() is None:
             return data
@@ -122,4 +181,34 @@ class CommonUserSerializer(EmailAdminOnlyMixin, UsernameAdminOnlyMixin, CommonMo
         if value is True:
             if not self.context['request'].user.is_superuser:
                 raise PermissionDenied
+        return value
+
+    def validate_password(self, value):
+        # A blank/whitespace password (disable login), a resubmitted masked
+        # placeholder, or a resubmission of the currently-stored hash (e.g. a
+        # client PUTting back an unmodified representation while editing an
+        # unrelated field, since 'password' isn't write_only) are all no-ops
+        # handled by _apply_password() -- none of them grant an
+        # externally-authenticated user a new working credential, so none
+        # need the can_user_change_password() check below.
+        if not value or not value.strip() or value == ENCRYPTED_STRING:
+            return value
+        # self.instance is None on create: a brand-new user has no AuthenticatorUser
+        # rows yet, so can_user_change_password() would trivially return True anyway.
+        if self.instance is not None and value != self.instance.password:
+            # ansible_base.authentication is an optional DAB app (see the
+            # installed-app guards in ansible_base/lib/utils/views/ansible_base.py
+            # for the same pattern); a consumer that doesn't install it has no
+            # external-identity concept to protect against, so fail open.
+            # apps.is_installed() (not a literal INSTALLED_APPS string check) is used
+            # here specifically because this guards a security control: a consumer
+            # that lists the app via its full AppConfig path (a valid Django form
+            # settings_logic.py's own checks don't need to worry about, since those
+            # only skip an optimization on a false negative, not a security check)
+            # would otherwise silently fail open and lose this protection.
+            if apps.is_installed('ansible_base.authentication'):
+                from ansible_base.authentication.utils.user import can_user_change_password
+
+                if not can_user_change_password(self.instance):
+                    raise PermissionDenied(_("Password changes are not allowed for users authenticated through an external identity provider."))
         return value
