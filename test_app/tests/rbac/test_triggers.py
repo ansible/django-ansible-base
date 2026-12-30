@@ -348,6 +348,28 @@ def test_defer_rbac_computations_give_permission_ok_before_stash(organization, r
 
 
 @pytest.mark.django_db
+def test_defer_rbac_computations_bulk_give_recompute_false_raises_after_stash(organization, rando, org_inv_rd):
+    """bulk_give_permissions(recompute=False) still raises after resources are
+    stashed: the defer guard is independent of the optional recomputation
+    pass, because the context's flush cannot recompute the role graphs a newly
+    created assignment affects."""
+    with defer_rbac_computations():
+        Inventory.objects.create(name='stash-trigger', organization=organization)
+        with pytest.raises(RuntimeError, match="Permission assignment/removal cannot be called"):
+            bulk_give_permissions(user_permissions=[(org_inv_rd, rando, organization)], recompute=False)
+
+
+@pytest.mark.django_db
+def test_bulk_give_recompute_false_ok_outside_defer(organization, rando, org_inv_rd):
+    """Outside a defer context recompute=False is the batching contract: the
+    assignment is written and the caller owns the recomputation pass."""
+    assignments = bulk_give_permissions(user_permissions=[(org_inv_rd, rando, organization)], recompute=False)
+
+    assert len(assignments) == 1
+    assert RoleUserAssignment.objects.filter(user=rando, role_definition=org_inv_rd, object_id=organization.pk).exists()
+
+
+@pytest.mark.django_db
 def test_defer_rbac_computations_remove_permission_raises_after_stash(organization, rando, org_inv_rd):
     """remove_permission raises after resources are stashed because RoleEvaluation is stale."""
     org_inv_rd.give_permission(rando, organization)
@@ -577,6 +599,30 @@ class TestBulkGivePermissions:
 
     def test_empty_is_noop(self):
         bulk_give_permissions()
+
+    def test_recompute_true_by_default(self, organization, rando, org_inv_rd):
+        with patch('ansible_base.rbac.pipeline._recompute_after_give') as mock_recompute:
+            bulk_give_permissions(user_permissions=[(org_inv_rd, rando, organization)])
+        mock_recompute.assert_called_once()
+
+    def test_recompute_false_skips_recomputation(self, organization, rando, org_inv_rd):
+        """recompute=False writes assignments without the per-call recomputation pass.
+
+        Callers batching assignments across many calls (e.g. migrations) run
+        compute_team_member_roles and recompute_role_evaluations once at the
+        end instead; until then evaluation data is stale for the new rows.
+        """
+        from ansible_base.rbac.caching import recompute_role_evaluations
+
+        with patch('ansible_base.rbac.pipeline._recompute_after_give') as mock_recompute:
+            assignments = bulk_give_permissions(user_permissions=[(org_inv_rd, rando, organization)], recompute=False)
+        mock_recompute.assert_not_called()
+        assert len(assignments) == 1
+        assert not rando.has_obj_perm(organization, 'view')
+
+        compute_team_member_roles()
+        recompute_role_evaluations([assignment.object_role for assignment in assignments])
+        assert rando.has_obj_perm(organization, 'view')
 
     def test_return_no_cross_product(self, organization, inv_rd):
         """Return value must contain only the requested assignments, not cross-product extras."""

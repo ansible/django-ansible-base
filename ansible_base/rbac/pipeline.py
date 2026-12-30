@@ -603,6 +603,7 @@ def give_assignments(
     user_resolved: Sequence[ResolvedAssignment] = (),
     team_resolved: Sequence[ResolvedAssignment] = (),
     content_objects: dict[tuple[int, str], ContentObject] | None = None,
+    recompute: bool = True,
 ) -> list[AssignmentBase]:
     """Assign roles from already-resolved assignments (skips validation).
 
@@ -618,11 +619,28 @@ def give_assignments(
             When provided, these are included in the dab_rbac_assignments_created signal.
             When None, the signal fires with an empty dict (consumer can fetch if needed).
 
-    Sends dab_rbac_assignments_created after recompute, and only when rows were actually
-    created (see docs/apps/rbac/bulk_operations.md).
+    Sends dab_rbac_assignments_created only when rows were actually created
+    (see docs/apps/rbac/bulk_operations.md).
+
+    ``recompute`` controls the RBAC recomputation pass that runs after the
+    write. Callers that spread assignments across many calls and want a single
+    recomputation pass at the end (e.g. a migration importing thousands of
+    assignments) may pass ``recompute=False``; they are then responsible for
+    running ``compute_team_member_roles`` and ``recompute_role_evaluations``
+    over the affected roles once all writes are done. Until they do,
+    permission evaluation data (``RoleEvaluation`` rows, ``has_obj_perm``) is
+    stale for the newly created assignments.
+
+    The ``defer_rbac_computations`` guard applies regardless of ``recompute``:
+    assignment writes inside that context are rejected once resource changes
+    are pending, because the context's flush cannot recompute the role graphs
+    a new assignment affects. Callers that batch recomputation must do so
+    outside a defer context.
     """
     if not user_resolved and not team_resolved:
         return []
+
+    _check_defer_guard()
 
     user_resolved = list(user_resolved)
     team_resolved = list(team_resolved)
@@ -632,7 +650,8 @@ def give_assignments(
 
     _clear_singleton_caches(created_assignments)
 
-    _recompute_after_give(lookup, created_assignments)
+    if recompute:
+        _recompute_after_give(lookup, created_assignments)
 
     if created_assignments:
         dab_rbac_assignments_created.send(
@@ -647,6 +666,7 @@ def give_assignments(
 def bulk_give_permissions(
     user_permissions: Sequence[PermissionTriple] = (),
     team_permissions: Sequence[PermissionTriple] = (),
+    recompute: bool = True,
 ) -> list[AssignmentBase]:
     """Convenience API: validates triples, resolves, and delegates to give_assignments.
 
@@ -657,12 +677,13 @@ def bulk_give_permissions(
     creation, audit, and bulk-signal path. See AAP-90170.
 
     Returns only the newly-created assignments (see give_assignments for why).
+    ``recompute`` is passed through to :func:`give_assignments`.
     """
     if not user_permissions and not team_permissions:
         return []
 
     user_resolved, team_resolved, content_objects = _resolve_assignments(user_permissions, team_permissions)
-    return give_assignments(user_resolved, team_resolved, content_objects=content_objects)
+    return give_assignments(user_resolved, team_resolved, content_objects=content_objects, recompute=recompute)
 
 
 def bulk_remove_permissions(
