@@ -832,9 +832,11 @@ class ObjectRole(ObjectRoleFields):
         eval_ct, child_model, filter_path = self.get_child_filters(permission, role_content_type, types_prefetch)
         if not eval_ct or (look_ahead and eval_ct != look_ahead.content_type_id):
             return set()
-        if eval_ct not in cached_id_lists:
-            cached_id_lists[eval_ct] = self._child_ids(permission, eval_ct, child_model, filter_path, object_id, types_prefetch, look_ahead, child_ids_cache)
-        return {(permission.codename, eval_ct, child_id) for child_id in cached_id_lists[eval_ct] if not look_ahead or child_id == look_ahead.pk}
+        # Local relationships and remote ObjectRole lookups can target the same content type.
+        cache_key = (eval_ct, child_model, filter_path)
+        if cache_key not in cached_id_lists:
+            cached_id_lists[cache_key] = self._child_ids(permission, eval_ct, child_model, filter_path, object_id, types_prefetch, look_ahead, child_ids_cache)
+        return {(permission.codename, eval_ct, child_id) for child_id in cached_id_lists[cache_key] if not look_ahead or child_id == look_ahead.pk}
 
     def expected_direct_permissions(self, types_prefetch, look_ahead: GenericObject | None = None, child_ids_cache=None) -> set[tuple[str, int, int | UUID]]:
         """The expected permissions that holding this ObjectRole confers to the holder

@@ -166,3 +166,21 @@ def test_remote_grandchild_add_permission(rando, organization, foo_type, foo_rd)
     assignment = org_rd.give_permission(rando, organization)
 
     assert RoleEvaluation.objects.filter(role=assignment.object_role, content_type_id=foo_type.pk, object_id=foo.pk, codename='add_bar').exists()
+
+
+@pytest.mark.django_db
+def test_remote_add_and_local_view_use_separate_child_queries(rando, organization, inventory):
+    """An inventory exists locally even when no remote assignment references it."""
+    inv_type = DABContentType.objects.get_for_model(inventory)
+    bar_type = DABContentType.objects.create(service='foo', app_label='foo', model='bar', parent_content_type=inv_type)
+    add_bar = DABPermission.objects.create(content_type=bar_type, codename='add_bar')
+    org_rd = RoleDefinition.objects.create_from_permissions(
+        name='Inventory viewer and bar creator',
+        permissions=['shared.view_organization', 'view_inventory', add_bar.api_slug],
+        content_type=DABContentType.objects.get_for_model(organization),
+    )
+
+    assignment = org_rd.give_permission(rando, organization)
+
+    rows = RoleEvaluation.objects.filter(role=assignment.object_role, content_type_id=inv_type.pk, object_id=inventory.pk)
+    assert set(rows.values_list('codename', flat=True)) == {'view_inventory'}
